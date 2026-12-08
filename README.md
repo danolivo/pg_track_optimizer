@@ -147,9 +147,11 @@ what you need:
   `wca_error`), execution time, and block statistics are all still
   collected.  Time-weighted metrics (`twa_error`, join/scan filter factors,
   SubPlan factor) are skipped and simply accumulate no samples.
-- **`timing`** (default): adds per-node timing, enabling every metric.
+- **`timing`** (default): adds per-node timing, enabling every metric
+  except the page re-reading factor (`f_reread`).
 - **`full`**: additionally collects per-node buffer usage and includes it
-  in the logged EXPLAIN output.  No stored metric depends on it.
+  in the logged EXPLAIN output.  `f_reread` is the only stored metric that
+  depends on it.
 
 ```sql
 -- Cheap always-on estimation-error tracking for row-heavy workloads
@@ -280,6 +282,7 @@ execution.
 | Production with scans, joins or analytical queries | `mode = normal`, `effort = rows` |
 | Investigating a specific workload, moderate concurrency | `mode = forced` |
 | Time-weighted metrics needed (`twa_error`, filter and SubPlan factors) | `effort = timing` or `full` |
+| Page re-reading factor needed (`f_reread`) | `effort = full` |
 
 Measured throughput for every combination of the two parameters is in
 [`benchmarking.md`](benchmarking.md).
@@ -331,6 +334,7 @@ LIMIT 10;
 | `f_join_filter` | rstats | JOIN filtering factor - dimensionless time-weighted filtering overhead for JOIN nodes per execution. Calculated as (filtered_rows / produced_rows) × relative_time. Tracks running statistics across executions. Higher values indicate JOINs where excessive filtering significantly impacts query performance, suggesting potential for better join strategies, indexes, or query rewrites. |
 | `f_scan_filter` | rstats | Scan filtering factor - dimensionless time-weighted filtering overhead for scan nodes per execution. Calculated as (filtered_rows / produced_rows) × relative_time. Tracks running statistics across executions. Higher values indicate scans where many rows were fetched but filtered out, consuming significant query time - prime candidates for better indexes or predicate pushdown. |
 | `f_worst_splan` | rstats | Worst SubPlan cost factor (nloops × total_cost) per execution. Tracks running statistics across executions. SubPlans execute once per outer row, making their effective cost much higher than planned. High values indicate expensive correlated subqueries that may benefit from being rewritten as JOINs or lateral joins. |
+| `f_reread` | rstats | Page re-reading factor per execution (needs `effort = full`). For every executed scan node, A is its page accesses (shared and local, hits and reads, including its child bitmap index scans and the SubPlans in its quals) and P is the `relpages` sum of the relations it reads (heap and/or index; TOAST is ignored). A node cannot touch more than P distinct pages, so anything above P is a repeated access or work of the node's subplans. The factor is the maximum over scan nodes of max(0, A − P) divided by the page accesses of the whole query: the share of the query's buffer traffic spent on re-reading in its worst scan. High values point at the inner side of a Nested Loop that re-reads the same table on every loop, rescans without Materialize, Index Scans with poor heap correlation, or scans made heavy by a SubPlan. Scan nodes over relations with unknown size (`relpages <= 0`: never vacuumed or analysed) are skipped; if no scan node qualifies, no sample is added, so `rr_cnt` may be lower than `nexecs` - `rr_cnt = 0` under `effort = full` means the query only reads relations the planner had no statistics for. |
 | `njoins` | rstats | Number of JOIN nodes (NestLoop, HashJoin, MergeJoin) per execution. Tracks running statistics across executions. Useful for detecting plan variability: if min and max differ significantly within the same queryId, it indicates that different executions produced plans with different JOIN structures - a sign of plan instability or parameter-sensitive planning that may warrant investigation. |
 | `evaluated_nodes` | integer | Number of plan nodes analysed |
 | `plan_nodes` | integer | Total plan nodes (some may be skipped, e.g., never-executed branches) |
@@ -493,10 +497,12 @@ differences in plan output across PostgreSQL versions.
 | `expected/subplan.out` | PG 19+ | `SubPlan expr_1` naming (new in PG 19); output via `portable_explain_analyze` |
 | `expected/subplan_1.out` | PG 17–18 | `SubPlan 1` naming; output via `portable_explain_analyze` |
 | `expected/interface.out` | all versions | No version-specific differences |
+| `expected/reread.out` | all versions | No EXPLAIN output; only counts and comparisons |
 
 ## Implementation Notes
 
 - **Filtering metrics**: The extension tracks filtering overhead separately from error calculations via `f_scan_filter` and `f_join_filter` metrics. For leaf nodes (scans), `f_scan_filter` captures `nfiltered1` weighted by relative time and output rows. For JOIN nodes, `f_join_filter` captures `nfiltered1 + nfiltered2` similarly weighted. These metrics help identify inefficient scans or joins where many rows are fetched but filtered out. Filtered tuples are **not** included in error calculations (`avg_error`, `rms_error`, etc.) to keep error metrics focused on cardinality estimation accuracy rather than filtering efficiency.
+- **Page re-reading factor**: `f_reread` takes relation sizes from `pg_class.relpages` in the relcache only, never from the storage manager, so it costs a few field reads per scan node. It is a statistic, not an exact count: a table that grew since its last VACUUM/ANALYZE inflates it, detoasting in a scan's quals adds TOAST pages to A but not to P, and many loops over the same few pages of a big table (hot keys) stay below P and go unnoticed. Temporary tables are not processed by autovacuum, so they only contribute if the application analyses them.
 - **Never-executed nodes**: Nodes in unexecuted branches (e.g., alternative index paths in conditional plans) are skipped. Without actual execution, we cannot determine how many tuples these subtrees would have produced, even for a single hypothetical call, making error calculation impossible for these paths.
 - **Memory overhead**: Large query texts consume shared memory
 - **No automatic cleanup**: Statistics must be manually reset or flushed

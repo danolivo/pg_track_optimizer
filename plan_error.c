@@ -18,8 +18,157 @@
 #include "executor/instrument.h"
 #include "nodes/execnodes.h"
 #include "optimizer/optimizer.h"
+#include "utils/rel.h"
 
 #include "plan_error.h"
+
+/*
+ * Add the relpages estimate of a relation to *pages.
+ *
+ * Returns false if the relation is not available or its size is unknown:
+ * relpages is -1 for a relation never vacuumed or analysed and 0 for one that
+ * was empty at that moment.  Either way it says nothing about the pages the
+ * node could have touched.
+ *
+ * Only the relcache copy of pg_class is consulted, never the storage manager:
+ * the factor is a statistic, and ExecutorEnd must stay cheap.
+ */
+static bool
+add_rel_pages(Relation rel, double *pages)
+{
+	if (rel == NULL || rel->rd_rel->relpages <= 0)
+		return false;
+
+	*pages += (double) rel->rd_rel->relpages;
+	return true;
+}
+
+/*
+ * Add the relpages of every index read below a Bitmap Heap Scan.
+ * Their accesses are part of the Bitmap Heap Scan's buffer usage.
+ */
+static bool
+bitmap_index_pages(PlanState *pstate, double *pages)
+{
+	PlanState **plans;
+	int			nplans;
+
+	if (pstate == NULL)
+		return false;
+
+	switch (nodeTag(pstate))
+	{
+		case T_BitmapIndexScanState:
+			return add_rel_pages(((BitmapIndexScanState *) pstate)->biss_RelationDesc,
+								 pages);
+		case T_BitmapAndState:
+			plans = ((BitmapAndState *) pstate)->bitmapplans;
+			nplans = ((BitmapAndState *) pstate)->nplans;
+			break;
+		case T_BitmapOrState:
+			plans = ((BitmapOrState *) pstate)->bitmapplans;
+			nplans = ((BitmapOrState *) pstate)->nplans;
+			break;
+		default:
+			return false;
+	}
+
+	for (int i = 0; i < nplans; i++)
+	{
+		if (!bitmap_index_pages(plans[i], pages))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Estimate how many distinct pages a scan node can touch: the relpages sum of
+ * the relations it reads.  TOAST and the visibility map are ignored.
+ *
+ * Returns -1 for a node that is not a scan of a relation, or when the size
+ * of any of its relations is unknown.
+ */
+static double
+scan_node_pages(PlanState *pstate)
+{
+	double		pages = 0.;
+	bool		ok;
+
+	/*
+	 * ss_currentRelation is only touched for node types that embed a
+	 * ScanState; reading it for anything else would be out of bounds.
+	 */
+#define HEAP_REL(ps) (((ScanState *) (ps))->ss_currentRelation)
+
+	switch (nodeTag(pstate))
+	{
+		case T_SeqScanState:
+		case T_SampleScanState:
+		case T_TidScanState:
+		case T_TidRangeScanState:
+			ok = add_rel_pages(HEAP_REL(pstate), &pages);
+			break;
+		case T_IndexScanState:
+			ok = add_rel_pages(HEAP_REL(pstate), &pages) &&
+				add_rel_pages(((IndexScanState *) pstate)->iss_RelationDesc, &pages);
+			break;
+		case T_IndexOnlyScanState:
+			ok = add_rel_pages(HEAP_REL(pstate), &pages) &&
+				add_rel_pages(((IndexOnlyScanState *) pstate)->ioss_RelationDesc, &pages);
+			break;
+		case T_BitmapHeapScanState:
+			ok = add_rel_pages(HEAP_REL(pstate), &pages) &&
+				bitmap_index_pages(outerPlanState(pstate), &pages);
+			break;
+		case T_BitmapIndexScanState:
+			/* No heap here: ss_currentRelation is not set */
+			ok = add_rel_pages(((BitmapIndexScanState *) pstate)->biss_RelationDesc,
+							   &pages);
+			break;
+		default:
+			/* Joins, Foreign/Custom/CTE/Function/Values scans, etc. */
+			return -1.;
+	}
+
+#undef HEAP_REL
+
+	return ok ? pages : -1.;
+}
+
+/*
+ * Update the page re-reading factor with one executed plan node.
+ * See the f_reread description in plan_error.h.
+ */
+static void
+reread_node(PlanState *pstate, PlanEstimatorContext *ctx)
+{
+	BufferUsage	   *bufusage;
+	double			accesses;
+	double			pages;
+	double			factor;
+
+	if (!ctx->has_buffers || ctx->page_accesses <= 0)
+		return;
+
+	pages = scan_node_pages(pstate);
+	if (pages <= 0.)
+		return;
+
+#if PG_VERSION_NUM >= 190000
+	bufusage = &pstate->instrument->instr.bufusage;
+#else
+	bufusage = &pstate->instrument->bufusage;
+#endif
+
+	accesses = (double) (bufusage->shared_blks_hit + bufusage->shared_blks_read +
+						 bufusage->local_blks_hit + bufusage->local_blks_read);
+
+	factor = Max(accesses - pages, 0.) / (double) ctx->page_accesses;
+
+	/* f_reread starts at -1: the first qualifying node makes it defined */
+	if (factor > ctx->f_reread)
+		ctx->f_reread = factor;
+}
 
 static bool
 prediction_walker(PlanState *pstate, void *context)
@@ -131,6 +280,13 @@ prediction_walker(PlanState *pstate, void *context)
 	}
 	else
 		node_time = 0.0;
+
+	/*
+	 * The page re-reading factor needs buffer usage only, so evaluate it
+	 * before the timing-based early exit below.
+	 */
+	if (nloops > 0.0)
+		reread_node(pstate, ctx);
 
 	if (nloops <= 0.0 || (ctx->has_timing && node_time <= 0.0))
 		/*
@@ -381,6 +537,10 @@ plan_error(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 	 * instrumentation (totaltime, buffer usage) is always present.
 	 */
 	ctx->has_timing = (queryDesc->instrument_options & INSTRUMENT_TIMER) != 0;
+	ctx->has_buffers = (queryDesc->instrument_options & INSTRUMENT_BUFFERS) != 0;
+
+	/* Becomes defined (>= 0) once a scan node with known relpages is seen */
+	ctx->f_reread = -1.;
 
 	ctx->avg_error = 0.;
 	ctx->rms_error = 0.;
@@ -434,6 +594,18 @@ plan_error(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 #else
 	ctx->temp_blks = queryDesc->totaltime->bufusage.temp_blks_written;
 #endif
+
+	/* Relation pages only (no temp blocks): the denominator of f_reread */
+	{
+#if PG_VERSION_NUM >= 190000
+		BufferUsage *qbuf = &queryDesc->query_instr->bufusage;
+#else
+		BufferUsage *qbuf = &queryDesc->totaltime->bufusage;
+#endif
+
+		ctx->page_accesses = qbuf->shared_blks_hit + qbuf->shared_blks_read +
+							 qbuf->local_blks_hit + qbuf->local_blks_read;
+	}
 
 	/*
 	 * Initialize the time-weighted factors: to their running maxima when

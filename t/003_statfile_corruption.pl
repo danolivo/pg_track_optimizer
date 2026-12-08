@@ -346,7 +346,7 @@ $node->stop;
 # Craft a file with a valid header and format version but an absurd
 # version-string length (0xFFFFFFFF).
 open(my $fh5, '>:raw', $flush_file) or die "Cannot create $flush_file: $!";
-print $fh5 pack('VVV', 12354678, 20260118, 0xFFFFFFFF)
+print $fh5 pack('VVV', 12354678, 20261208, 0xFFFFFFFF)
     or die "Cannot write crafted file: $!";
 close($fh5);
 
