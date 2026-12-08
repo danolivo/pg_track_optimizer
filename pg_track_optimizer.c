@@ -59,7 +59,7 @@ PG_MODULE_MAGIC_EXT(
 );
 #endif
 
-#define DATATBL_NCOLS	(17)
+#define DATATBL_NCOLS	(18)
 
 /* INJECTION_POINT() grew a second argument in PostgreSQL 18 */
 #if PG_VERSION_NUM >= 180000
@@ -140,6 +140,7 @@ typedef struct DSMOptimizerTrackerEntry
 	RStats					f_join_filter;	/* Maximum filtered rows (nfiltered1+nfiltered2) across JOIN nodes */
 	RStats					f_scan_filter;	/* Maximum nfiltered1 for leaf nodes in the query plan */
 	RStats					f_worst_splan;	/* Worst SubPlan factor: (nloops/log(nloops+1)) * (time/total_time) */
+	RStats					f_reread;		/* Page re-reading factor: max over scans of max(0, A - P) / page accesses */
 	RStats					njoins;			/* Number of JOIN nodes per execution - running stats */
 	int64					nexecs;				/* Number of executions tracked */
 
@@ -667,6 +668,7 @@ store_data(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 		rstats_set_empty(&entry->f_join_filter);
 		rstats_set_empty(&entry->f_scan_filter);
 		rstats_set_empty(&entry->f_worst_splan);
+		rstats_set_empty(&entry->f_reread);
 		rstats_set_empty(&entry->njoins);
 
 		entry->nexecs = 0;
@@ -734,6 +736,14 @@ store_data(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 		rstats_add_value(&entry->f_scan_filter, ctx->f_scan_filter);
 	if (ctx->f_worst_splan >= 0.)
 		rstats_add_value(&entry->f_worst_splan, ctx->f_worst_splan);
+
+	/*
+	 * The page re-reading factor needs per-node buffer usage (effort = full)
+	 * and at least one scan node with known relpages.  Otherwise it is -1 and
+	 * no sample is added, so f_reread's count may be lower than nexecs.
+	 */
+	if (ctx->f_reread >= 0.)
+		rstats_add_value(&entry->f_reread, ctx->f_reread);
 	Assert(ctx->njoins >= 0);
 	rstats_add_value(&entry->njoins, (double) ctx->njoins);
 
@@ -1086,6 +1096,7 @@ pg_track_optimizer(PG_FUNCTION_ARGS)
 		values[i++] = RStatsPGetDatum(&entry->f_join_filter);
 		values[i++] = RStatsPGetDatum(&entry->f_scan_filter);
 		values[i++] = RStatsPGetDatum(&entry->f_worst_splan);
+		values[i++] = RStatsPGetDatum(&entry->f_reread);
 		values[i++] = RStatsPGetDatum(&entry->njoins);
 
 		values[i++] = Int32GetDatum(entry->evaluated_nodes);
@@ -1298,7 +1309,7 @@ track_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 PG_FUNCTION_INFO_V1(to_flush);
 
 static const uint32 DATA_FILE_HEADER	= 12354678;
-static const uint32 DATA_FORMAT_VERSION = 20260118; /* EOF marker entry instead of upfront count */
+static const uint32 DATA_FORMAT_VERSION = 20261208; /* f_reread added to the entry */
 static const char *DATA_PG_VERSION_STR = PG_VERSION_STR;
 
 #define EXTENSION_NAME "pg_track_optimizer"
@@ -1746,6 +1757,7 @@ _load_hash_table(TODSMRegistry *state)
 		memcpy(&entry->f_join_filter, &disk_entry.f_join_filter, sizeof(RStats));
 		memcpy(&entry->f_scan_filter, &disk_entry.f_scan_filter, sizeof(RStats));
 		memcpy(&entry->f_worst_splan, &disk_entry.f_worst_splan, sizeof(RStats));
+		memcpy(&entry->f_reread, &disk_entry.f_reread, sizeof(RStats));
 		memcpy(&entry->njoins, &disk_entry.njoins, sizeof(RStats));
 
 		entry->nexecs = disk_entry.nexecs;

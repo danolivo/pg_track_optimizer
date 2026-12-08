@@ -35,6 +35,13 @@ typedef struct PlanEstimatorContext
 	 */
 	bool	has_timing;
 
+	/*
+	 * Whether per-node buffer usage (INSTRUMENT_BUFFERS) was collected for
+	 * this execution.  Only effort = full (or EXPLAIN (ANALYZE, BUFFERS))
+	 * provides it; without it f_reread is reported as -1.
+	 */
+	bool	has_buffers;
+
 	double	totaltime; /* In msecs */
 	double	totalcost;
 
@@ -60,6 +67,13 @@ typedef struct PlanEstimatorContext
 	int64	blks_accessed;	/* Sum of all block hits, reads, and writes */
 	int64	temp_blks;		/* Temp blocks (read + written) - indicates work_mem issues */
 
+	/*
+	 * Relation page accesses of the whole query: shared and local, hits and
+	 * reads.  Unlike blks_accessed it excludes temp blocks, which are not
+	 * pages of any relation.  Denominator of f_reread.
+	 */
+	int64	page_accesses;
+
 	/* JOIN filtering statistics */
 	double	f_join_filter;
 
@@ -82,6 +96,23 @@ typedef struct PlanEstimatorContext
 	 * for JOIN conversion).
 	 */
 	double	f_worst_splan;
+
+	/*
+	 * Page re-reading factor.
+	 *
+	 * For every executed scan node, A is its page accesses (shared + local,
+	 * hits + reads, taken from the node instrumentation as is, so it includes
+	 * child bitmap index scans and the node's SubPlans/InitPlans) and P is the
+	 * relpages sum of the relations it can read (heap and/or index, no TOAST).
+	 * A node cannot touch more than P distinct pages of its own relations, so
+	 * anything above P is a repeated access or the work of its subplans:
+	 *   f_reread = max over scan nodes of max(0, A - P) / page_accesses
+	 *
+	 * Nodes whose relpages are unknown (<= 0) are skipped.  The factor stays
+	 * -1 (not collected) when no scan node qualifies or per-node buffer usage
+	 * was not collected.
+	 */
+	double	f_reread;
 
 } PlanEstimatorContext;
 

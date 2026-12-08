@@ -240,6 +240,7 @@ CREATE FUNCTION pg_track_optimizer(
 	OUT f_join_filter   rstats,
 	OUT f_scan_filter   rstats,
 	OUT f_worst_splan   rstats,
+	OUT f_reread        rstats,
 	OUT njoins          rstats,
 	OUT evaluated_nodes integer,
 	OUT plan_nodes      integer,
@@ -305,6 +306,11 @@ CREATE VIEW pg_track_optimizer AS SELECT
   t.f_worst_splan -> 'min' AS sp_min, t.f_worst_splan -> 'max' AS sp_max,
   t.f_worst_splan -> 'count' AS sp_cnt,
   t.f_worst_splan -> 'mean' AS sp_avg, t.f_worst_splan -> 'stddev' AS sp_dev,
+
+  /* Page re-reading factor statistics (share of page accesses above relpages) */
+  t.f_reread -> 'min' AS rr_min, t.f_reread -> 'max' AS rr_max,
+  t.f_reread -> 'count' AS rr_cnt,
+  t.f_reread -> 'mean' AS rr_avg, t.f_reread -> 'stddev' AS rr_dev,
 
   /* Number of JOIN nodes statistics */
   t.njoins -> 'min' AS nj_min, t.njoins -> 'max' AS nj_max,

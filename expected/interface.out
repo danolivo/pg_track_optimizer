@@ -76,6 +76,11 @@ FROM pg_track_optimizer_status;
  sp_cnt          | double precision |           |          | 
  sp_avg          | double precision |           |          | 
  sp_dev          | double precision |           |          | 
+ rr_min          | double precision |           |          | 
+ rr_max          | double precision |           |          | 
+ rr_cnt          | double precision |           |          | 
+ rr_avg          | double precision |           |          | 
+ rr_dev          | double precision |           |          | 
  nj_min          | double precision |           |          | 
  nj_max          | double precision |           |          | 
  nj_cnt          | double precision |           |          | 

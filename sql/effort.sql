@@ -3,7 +3,9 @@
 -- 'rows' collects per-node row counters only: the estimation-error metrics
 -- (avg/rms/wca) and the query-level statistics (exec_time, blocks) are
 -- still gathered, while the time-weighted metrics (twa_error, filter and
--- SubPlan factors) are skipped.  'timing' collects everything.
+-- SubPlan factors) are skipped.  'timing' collects every metric except the
+-- page re-reading factor (f_reread), which needs the per-node buffer usage
+-- that only 'full' collects.
 CREATE EXTENSION pg_track_optimizer;
 SELECT pg_track_optimizer_reset() >= 0 AS reset_ok;
 
@@ -18,21 +20,31 @@ SELECT count(*) FROM effort_test WHERE x > 10;
 SET pg_track_optimizer.effort = 'timing';
 SELECT sum(x) FROM effort_test WHERE x > 20;
 
+SET pg_track_optimizer.effort = 'full';
+SELECT max(x) FROM effort_test WHERE x > 30;
+
 SET pg_track_optimizer.mode = 'disabled';
 
 -- rows effort: estimation errors and query-level stats have one sample,
--- time-weighted metrics have none
-SELECT avg_cnt, rms_cnt, wca_cnt, twa_cnt, jf_cnt, sf_cnt, sp_cnt,
+-- time-weighted metrics and f_reread have none
+SELECT avg_cnt, rms_cnt, wca_cnt, twa_cnt, jf_cnt, sf_cnt, sp_cnt, rr_cnt,
        time_cnt, blks_cnt, nexecs
 FROM pg_track_optimizer
 WHERE query LIKE '%count(*) FROM effort_test%'
   AND query NOT LIKE '%pg_track_optimizer%';
 
--- timing effort: every metric has a sample
-SELECT avg_cnt, rms_cnt, wca_cnt, twa_cnt, jf_cnt, sf_cnt, sp_cnt,
+-- timing effort: every metric but f_reread has a sample
+SELECT avg_cnt, rms_cnt, wca_cnt, twa_cnt, jf_cnt, sf_cnt, sp_cnt, rr_cnt,
        time_cnt, blks_cnt, nexecs
 FROM pg_track_optimizer
 WHERE query LIKE '%sum(x) FROM effort_test%'
+  AND query NOT LIKE '%pg_track_optimizer%';
+
+-- full effort: every metric has a sample
+SELECT avg_cnt, rms_cnt, wca_cnt, twa_cnt, jf_cnt, sf_cnt, sp_cnt, rr_cnt,
+       time_cnt, blks_cnt, nexecs
+FROM pg_track_optimizer
+WHERE query LIKE '%max(x) FROM effort_test%'
   AND query NOT LIKE '%pg_track_optimizer%';
 
 -- Clean up
