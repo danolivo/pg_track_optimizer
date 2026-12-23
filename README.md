@@ -147,9 +147,20 @@ what you need:
   `wca_error`), execution time, and block statistics are all still
   collected.  Time-weighted metrics (`twa_error`, join/scan filter factors,
   SubPlan factor) are skipped and simply accumulate no samples.
-- **`timing`** (default): adds per-node timing, enabling every metric.
+- **`timing`** (default): adds per-node timing, enabling every metric
+  except the parameterised scan factor (`f_reread`).
 - **`full`**: additionally collects per-node buffer usage and includes it
-  in the logged EXPLAIN output.  No stored metric depends on it.
+  in the logged EXPLAIN output.  `f_reread` is the only stored metric that
+  depends on it.
+
+The level is a minimum.  A metric is computed whenever the instrumentation
+it needs is there, and a query can ask for more itself: an
+`EXPLAIN (ANALYZE, BUFFERS)` run at `effort = timing` can add an `f_reread`
+sample, and an `EXPLAIN ANALYZE` run at `effort = rows` can add time-weighted
+samples, if the plan has what the metric measures (for `f_reread`, a
+parameterised scan of a table with a known size).  On PostgreSQL 18 and later
+`EXPLAIN ANALYZE` includes `BUFFERS` by default, so it can add an `f_reread`
+sample at any level.  The sample counts (`*_cnt`) show how many executions contributed.
 
 ```sql
 -- Cheap always-on estimation-error tracking for row-heavy workloads
@@ -280,6 +291,7 @@ execution.
 | Production with scans, joins or analytical queries | `mode = normal`, `effort = rows` |
 | Investigating a specific workload, moderate concurrency | `mode = forced` |
 | Time-weighted metrics needed (`twa_error`, filter and SubPlan factors) | `effort = timing` or `full` |
+| Parameterised scan factor needed (`f_reread`) | `effort = full` |
 
 Measured throughput for every combination of the two parameters is in
 [`benchmarking.md`](benchmarking.md).
@@ -331,6 +343,7 @@ LIMIT 10;
 | `f_join_filter` | rstats | JOIN filtering factor - dimensionless time-weighted filtering overhead for JOIN nodes per execution. Calculated as (filtered_rows / produced_rows) × relative_time. Tracks running statistics across executions. Higher values indicate JOINs where excessive filtering significantly impacts query performance, suggesting potential for better join strategies, indexes, or query rewrites. |
 | `f_scan_filter` | rstats | Scan filtering factor - dimensionless time-weighted filtering overhead for scan nodes per execution. Calculated as (filtered_rows / produced_rows) × relative_time. Tracks running statistics across executions. Higher values indicate scans where many rows were fetched but filtered out, consuming significant query time - prime candidates for better indexes or predicate pushdown. |
 | `f_worst_splan` | rstats | Worst SubPlan cost factor (nloops × total_cost) per execution. Tracks running statistics across executions. SubPlans execute once per outer row, making their effective cost much higher than planned. High values indicate expensive correlated subqueries that may benefit from being rewritten as JOINs or lateral joins. |
+| `f_reread` | rstats | Parameterised scan factor per execution (needs per-node buffer usage: `effort = full`, or the query's own `EXPLAIN (ANALYZE, BUFFERS)`): how many full scans of a table its parameterised scan cost, weighted by the scan's share of the query's page accesses. A scan is parameterised when its plan refers to a parameter that changes from one execution of the node to the next: a Nested Loop parameter or a parameter of a correlated SubPlan. Results of uncorrelated InitPlans, the Gather rescan parameter and the EvalPlanQual parameter of LockRows and ModifyTable do not count, so a plain `SELECT ... FOR UPDATE`, `UPDATE` or `DELETE` gets no sample. For every executed parameterised scan of a heap, A is its page accesses (shared and local, hits and reads, over all loops; child bitmap index scans included; SubPlans and InitPlans the node evaluated in its filter, target list, TABLESAMPLE arguments or TID quals excluded, wherever the InitPlan is attached, and for a Bitmap Heap Scan also those in the index quals of its bitmap subtree) and P is the `relpages` of its heap - what one Seq Scan of the table would touch. That holds for index scans too: an Index Only Scan over an all-visible table touches mostly index pages, yet it is still compared with one pass over the heap. k = A / P is the number of full scans the parameterised access cost and s = A / page accesses of the query is its weight (shared and local hits and reads of the whole query, without temp blocks, which are not pages of any table); the factor is the maximum over parameterised scan nodes of k × s. k < 1 means the parameterisation paid off, k > 1 that it touched more pages than one full pass over the table, which points at the choice between a Nested Loop and a Hash or Merge Join. Hits and reads are counted alike: whether a page was in shared buffers depends on the workload, not on the plan. The factor is unbounded on purpose: a very bad query stands out at once. Non-parameterised scans add nothing, whether executed once or rescanned (e.g. the inner side of a Nested Loop without Materialize): repeated reading of the same data is a different class of planning error and is left to another factor. Scan nodes over relations with unknown size are skipped too: `relpages <= 0`, i.e. never vacuumed or analysed, or empty at that moment. So are nodes that scan no heap (Foreign, Custom, Function, CTE and Values scans; a Bitmap Index Scan counts as part of its Bitmap Heap Scan). If no scan node qualifies, no sample is added, so `rr_cnt` may be lower than `nexecs`: `rr_cnt` counts the executions that had a parameterised heap scan of a table with a known size, among those collected with per-node buffer usage. |
 | `njoins` | rstats | Number of JOIN nodes (NestLoop, HashJoin, MergeJoin) per execution. Tracks running statistics across executions. Useful for detecting plan variability: if min and max differ significantly within the same queryId, it indicates that different executions produced plans with different JOIN structures - a sign of plan instability or parameter-sensitive planning that may warrant investigation. |
 | `evaluated_nodes` | integer | Number of plan nodes analysed |
 | `plan_nodes` | integer | Total plan nodes (some may be skipped, e.g., never-executed branches) |
@@ -385,6 +398,8 @@ SELECT pg_track_optimizer_reset();
 ```
 
 Statistics live in shared memory until `pg_track_optimizer_reset()` is called or PostgreSQL shuts down. With `auto_flush` on (the default) every normally exiting backend writes them to disk, and the file is loaded back when the shared segment is first created after a start, so a clean restart loses nothing; a crash loses whatever accumulated since the last flush. Use `pg_track_optimizer_flush()` to save a snapshot explicitly, e.g. before maintenance.
+
+The file carries a format version. A build whose hash table entry has a different layout refuses the file at start and begins with an empty table; the file itself stays until the next flush overwrites it. Builds that change the layout bump the version, so on an upgrade or a rollback across such a build, archive a copy of the file first if the history matters.
 
 > **Note**: Both `pg_track_optimizer_flush()` and `pg_track_optimizer_reset()` require superuser privileges.
 
@@ -493,10 +508,12 @@ differences in plan output across PostgreSQL versions.
 | `expected/subplan.out` | PG 19+ | `SubPlan expr_1` naming (new in PG 19); output via `portable_explain_analyze` |
 | `expected/subplan_1.out` | PG 17–18 | `SubPlan 1` naming; output via `portable_explain_analyze` |
 | `expected/interface.out` | all versions | No version-specific differences |
+| `expected/reread.out` | all versions | No EXPLAIN output; only counts and comparisons |
 
 ## Implementation Notes
 
 - **Filtering metrics**: The extension tracks filtering overhead separately from error calculations via `f_scan_filter` and `f_join_filter` metrics. For leaf nodes (scans), `f_scan_filter` captures `nfiltered1` weighted by relative time and output rows. For JOIN nodes, `f_join_filter` captures `nfiltered1 + nfiltered2` similarly weighted. These metrics help identify inefficient scans or joins where many rows are fetched but filtered out. Filtered tuples are **not** included in error calculations (`avg_error`, `rms_error`, etc.) to keep error metrics focused on cardinality estimation accuracy rather than filtering efficiency.
+- **Parameterised scan factor**: `f_reread` takes table sizes from `pg_class.relpages` in the relcache only, never from the storage manager, so it costs a few field reads per scan node. It is a qualitative statistic: a table that grew since its last VACUUM/ANALYZE inflates it in proportion, detoasting in a scan's quals adds TOAST pages to A but not to P, and non-parameterised rescans and single-pass index scans with poor heap correlation are not covered. An InitPlan is evaluated lazily by the first expression that reads its output, and its pages are subtracted from that node only; the first referring node in a children-first walk of the plan that has run that expression is taken as that node. Quals and target lists count as run once the node fetched a tuple. This is wrong when a qual short-circuits before it reads the output, and when two nodes refer to the same InitPlan output and a Hash Join builds its inner side first. SubPlans and InitPlans in the index conditions of an Index Scan or Index Only Scan are left in: for a parameterised scan, the parent evaluates them when it rescans the scan. The index conditions of the Bitmap Index Scans below a Bitmap Heap Scan are the exception: the heap scan rescans them inside its own call, so their SubPlans and InitPlans are subtracted from it. Parameterisation is decided from the plan (`extParam` minus outputs of uncorrelated InitPlans, Gather rescan parameters and LockRows/ModifyTable `epqParam`), not from the loop counts. Temporary tables are not processed by autovacuum, so they only contribute once a manual VACUUM or ANALYZE gives them a positive `relpages`.
 - **Never-executed nodes**: Nodes in unexecuted branches (e.g., alternative index paths in conditional plans) are skipped. Without actual execution, we cannot determine how many tuples these subtrees would have produced, even for a single hypothetical call, making error calculation impossible for these paths.
 - **Memory overhead**: Large query texts consume shared memory
 - **No automatic cleanup**: Statistics must be manually reset or flushed
