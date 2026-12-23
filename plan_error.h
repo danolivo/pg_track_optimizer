@@ -35,6 +35,13 @@ typedef struct PlanEstimatorContext
 	 */
 	bool	has_timing;
 
+	/*
+	 * Whether per-node buffer usage (INSTRUMENT_BUFFERS) was collected for
+	 * this execution.  Only effort = full (or EXPLAIN (ANALYZE, BUFFERS))
+	 * provides it; without it f_reread is reported as -1.
+	 */
+	bool	has_buffers;
+
 	double	totaltime; /* In msecs */
 	double	totalcost;
 
@@ -60,6 +67,13 @@ typedef struct PlanEstimatorContext
 	int64	blks_accessed;	/* Sum of all block hits, reads, and writes */
 	int64	temp_blks;		/* Temp blocks (read + written) - indicates work_mem issues */
 
+	/*
+	 * Relation page accesses of the whole query: shared and local, hits and
+	 * reads.  Unlike blks_accessed it excludes temp blocks, which are not
+	 * pages of any relation.  Denominator of f_reread.
+	 */
+	int64	page_accesses;
+
 	/* JOIN filtering statistics */
 	double	f_join_filter;
 
@@ -82,6 +96,32 @@ typedef struct PlanEstimatorContext
 	 * for JOIN conversion).
 	 */
 	double	f_worst_splan;
+
+	/*
+	 * Parameterised scan factor.
+	 *
+	 * For a parameterised scan (see node_parameterised()), A is its page
+	 * accesses over all loops, without the SubPlans and InitPlans it
+	 * evaluated (see charge_initplans()), and P is the relpages of its heap,
+	 * i.e. one full scan of the table:
+	 *   k = A / P         - full scans the parameterised access cost
+	 *   s = A / A_query   - the node's share of the query's page accesses
+	 *   f_reread = max over parameterised scans of k * s
+	 * Do not bound it: a very bad query must stand out at once.
+	 *
+	 * -1 (not collected) without per-node buffer usage or without a
+	 * parameterised scan of a table with known relpages.
+	 */
+	double	f_reread;
+
+	/*
+	 * Parameters seen so far that do not parameterise a scan.  See
+	 * collect_fixed_params().
+	 */
+	Bitmapset  *fixed_params;
+
+	/* InitPlans seen so far, as PendingInitPlan.  See charge_initplans(). */
+	List	   *initplans;
 
 } PlanEstimatorContext;
 

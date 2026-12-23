@@ -17,10 +17,481 @@
 
 #include "executor/instrument.h"
 #include "nodes/execnodes.h"
+#include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
+#include "utils/rel.h"
 
 #include "plan_error.h"
 
+/*
+ * An InitPlan seen on the way down the plan tree, waiting for the plan node
+ * whose expression evaluated it.  See charge_initplans().
+ */
+typedef struct PendingInitPlan
+{
+	SubPlanState *sps;
+	bool		charged;		/* attributed to a node already */
+} PendingInitPlan;
+
+/*
+ * PARAM_EXEC parameters and SubPlans referenced by the expressions that a
+ * plan node evaluates inside its own ExecProcNode() call.
+ */
+typedef struct NodeExprRefs
+{
+	Bitmapset  *paramids;
+	Bitmapset  *subplan_ids;
+} NodeExprRefs;
+
+static bool
+expr_refs_walker(Node *node, void *context)
+{
+	NodeExprRefs *refs = (NodeExprRefs *) context;
+
+	if (node == NULL)
+		return false;
+
+	if (IsA(node, Param) && ((Param *) node)->paramkind == PARAM_EXEC)
+		refs->paramids = bms_add_member(refs->paramids,
+										((Param *) node)->paramid);
+	else if (IsA(node, SubPlan))
+		refs->subplan_ids = bms_add_member(refs->subplan_ids,
+										   ((SubPlan *) node)->plan_id);
+
+	/* Descends into SubPlan args too: they are evaluated by this node */
+	return expression_tree_walker(node, expr_refs_walker, context);
+}
+
+/*
+ * Adds to *refs the index quals of a Bitmap Heap Scan's bitmap subtree.
+ */
+static void
+bitmap_expr_refs(Plan *plan, NodeExprRefs *refs)
+{
+	switch (nodeTag(plan))
+	{
+		case T_BitmapIndexScan:
+			expr_refs_walker((Node *) ((BitmapIndexScan *) plan)->indexqual,
+							 refs);
+			break;
+		case T_BitmapAnd:
+			foreach_ptr(Plan, child, ((BitmapAnd *) plan)->bitmapplans)
+				bitmap_expr_refs(child, refs);
+			break;
+		case T_BitmapOr:
+			foreach_ptr(Plan, child, ((BitmapOr *) plan)->bitmapplans)
+				bitmap_expr_refs(child, refs);
+			break;
+		default:
+			break;
+	}
+}
+
+/*
+ * Fills *refs from the expressions of a plan node that are evaluated inside
+ * its ExecProcNode() call, so that the buffer accesses of the SubPlans and
+ * InitPlans they evaluate are part of the node's instrumentation: quals,
+ * target list, join quals, a Result's one-time filter, the TABLESAMPLE
+ * arguments of a Sample Scan, the TID quals of a Tid Scan or Tid Range Scan,
+ * and the index quals of a Bitmap Heap Scan's bitmap subtree.
+ *
+ * TABLESAMPLE arguments and TID quals belong here: SampleNext(), TidNext()
+ * and TidRangeNext() evaluate them inside the scan's ExecProcNode(), and a
+ * rescan only discards the result.
+ *
+ * A node's own index quals are left out on purpose.  For a parameterised
+ * scan, their runtime keys are computed in ExecReScan(), which the parent
+ * (Nested Loop, SubPlan, Memoize) calls inside its own ExecProcNode(): their
+ * SubPlans and InitPlans are charged to the parent, not to the scan.  The
+ * bitmap subtree is the exception: ExecReScanBitmapHeapScan() leaves the
+ * rescan of a child with changed parameters to MultiExecProcNode(), which
+ * the Bitmap Heap Scan calls inside its own ExecProcNode().
+ */
+static void
+node_expr_refs(PlanState *pstate, NodeExprRefs *refs)
+{
+	Plan	   *plan = pstate->plan;
+#if PG_VERSION_NUM >= 190000
+	NodeInstrumentation *instr = pstate->instrument;
+#else
+	Instrumentation *instr = pstate->instrument;
+#endif
+	bool		per_tuple;
+
+	refs->paramids = NULL;
+	refs->subplan_ids = NULL;
+
+	/*
+	 * Quals, target list and join quals run only for the tuples the node
+	 * fetched: a node that produced and rejected nothing has not evaluated
+	 * them, so it has not evaluated an InitPlan they refer to either.  A
+	 * qual that short-circuits before it reads a parameter is still taken
+	 * as having read it.
+	 */
+	per_tuple = instr->ntuples + instr->nfiltered1 + instr->nfiltered2 > 0.;
+
+	if (per_tuple)
+	{
+		expr_refs_walker((Node *) plan->qual, refs);
+		expr_refs_walker((Node *) plan->targetlist, refs);
+	}
+
+	/* The rest runs once the node is executed, whatever it fetches */
+	switch (nodeTag(plan))
+	{
+		case T_NestLoop:
+		case T_MergeJoin:
+		case T_HashJoin:
+			if (per_tuple)
+				expr_refs_walker((Node *) ((Join *) plan)->joinqual, refs);
+			break;
+		case T_Result:
+			expr_refs_walker(((Result *) plan)->resconstantqual, refs);
+			break;
+		case T_BitmapHeapScan:
+			bitmap_expr_refs(outerPlan(plan), refs);
+			break;
+		case T_SampleScan:
+			{
+				TableSampleClause *tsc = ((SampleScan *) plan)->tablesample;
+
+				/* tablesample_init() evaluates them on the first fetch */
+				expr_refs_walker((Node *) tsc->args, refs);
+				expr_refs_walker((Node *) tsc->repeatable, refs);
+			}
+			break;
+		case T_TidScan:
+			expr_refs_walker((Node *) ((TidScan *) plan)->tidquals, refs);
+			break;
+		case T_TidRangeScan:
+			expr_refs_walker((Node *) ((TidRangeScan *) plan)->tidrangequals,
+							 refs);
+			break;
+		default:
+			break;
+	}
+}
+
+/*
+ * Returns relpages of the heap a scan node reads, from the relcache.
+ *
+ * Index scans get the heap size too, not the index size: the factor compares
+ * a parameterised scan with one Seq Scan of its table.
+ *
+ * Returns -1 for a node that scans no heap (joins, Bitmap Index Scan,
+ * Foreign/Custom/CTE/Function/Values scans) and for relpages <= 0: never
+ * vacuumed or analysed, or empty at that moment, which says nothing about
+ * the table size.
+ *
+ * No smgrnblocks(): the factor is a statistic, and ExecutorEnd must stay
+ * cheap.
+ */
+static double
+scan_heap_pages(PlanState *pstate)
+{
+	Relation	rel;
+
+	switch (nodeTag(pstate))
+	{
+		case T_SeqScanState:
+		case T_SampleScanState:
+		case T_TidScanState:
+		case T_TidRangeScanState:
+		case T_IndexScanState:
+		case T_IndexOnlyScanState:
+		case T_BitmapHeapScanState:
+			/* All of them embed a ScanState */
+			rel = ((ScanState *) pstate)->ss_currentRelation;
+			break;
+		default:
+			return -1.;
+	}
+
+	if (rel == NULL || rel->rd_rel->relpages <= 0)
+		return -1.;
+
+	return (double) rel->rd_rel->relpages;
+}
+
+/*
+ * Returns page accesses (shared + local, hits + reads) of a plan node over
+ * all loops and all parallel participants, 0 without instrumentation.
+ * ExecParallelFinish() has already folded the workers' buffer usage into the
+ * leader's instrumentation.
+ */
+static double
+node_page_accesses(PlanState *pstate)
+{
+	BufferUsage *bufusage;
+
+	if (pstate == NULL || pstate->instrument == NULL)
+		return 0.;
+
+#if PG_VERSION_NUM >= 190000
+	bufusage = &pstate->instrument->instr.bufusage;
+#else
+	bufusage = &pstate->instrument->bufusage;
+#endif
+
+	return (double) (bufusage->shared_blks_hit + bufusage->shared_blks_read +
+					 bufusage->local_blks_hit + bufusage->local_blks_read);
+}
+
+/*
+ * Adds to ctx->fixed_params the PARAM_EXEC parameters that a plan node sets
+ * for its subtree without parameterising any scan in it:
+ *
+ * - outputs of an uncorrelated InitPlan: it runs once per query.  A
+ *   correlated one (inside a correlated SubPlan, referring to the outer
+ *   query) is recomputed on every call, so its outputs do parameterise the
+ *   scans that use them;
+ * - Gather/Gather Merge rescan_param, which the planner puts into extParam
+ *   of the parallel-aware nodes below to signal a rescan;
+ * - LockRows/ModifyTable epqParam, which the planner forces into extParam of
+ *   every scan below, so that an EvalPlanQual recheck rescans them.
+ *
+ * Each of them sits on an ancestor of the scans referring to it, or on the
+ * scan itself, so the caller must collect a node's parameters before
+ * descending into it.  Every InitPlan is also registered in ctx->initplans
+ * for charge_initplans().  A node type that finalize_plan() starts treating the
+ * same way must be added here, or every scan below it counts as
+ * parameterised.
+ */
+static void
+collect_fixed_params(PlanState *pstate, PlanEstimatorContext *ctx)
+{
+	Plan	   *plan = pstate->plan;
+	int			paramid = -1;
+
+	foreach_node(SubPlanState, sps, pstate->initPlan)
+	{
+		PendingInitPlan *pending = palloc(sizeof(PendingInitPlan));
+
+		pending->sps = sps;
+		pending->charged = false;
+		ctx->initplans = lappend(ctx->initplans, pending);
+
+		/* The ancestors' parameters are already collected */
+		if (bms_nonempty_difference(sps->planstate->plan->extParam,
+									ctx->fixed_params))
+			continue;
+
+		foreach_int(setparam, sps->subplan->setParam)
+			ctx->fixed_params = bms_add_member(ctx->fixed_params, setparam);
+	}
+
+	/*
+	 * Gather evaluates the InitPlans listed in initParam itself, before it
+	 * starts the workers: no node below gets their buffer accesses.
+	 */
+	if (IsA(plan, Gather) || IsA(plan, GatherMerge))
+	{
+		Bitmapset  *initparam = IsA(plan, Gather) ?
+			((Gather *) plan)->initParam : ((GatherMerge *) plan)->initParam;
+
+		foreach_ptr(PendingInitPlan, pending, ctx->initplans)
+		{
+			foreach_int(setparam, pending->sps->subplan->setParam)
+			{
+				if (bms_is_member(setparam, initparam))
+					pending->charged = true;
+			}
+		}
+	}
+
+	switch (nodeTag(plan))
+	{
+		case T_Gather:
+			paramid = ((Gather *) plan)->rescan_param;
+			break;
+		case T_GatherMerge:
+			paramid = ((GatherMerge *) plan)->rescan_param;
+			break;
+		case T_LockRows:
+			paramid = ((LockRows *) plan)->epqParam;
+			break;
+		case T_ModifyTable:
+			paramid = ((ModifyTable *) plan)->epqParam;
+			break;
+		default:
+			break;
+	}
+
+	if (paramid >= 0)
+		ctx->fixed_params = bms_add_member(ctx->fixed_params, paramid);
+}
+
+/*
+ * Returns true if the node's plan refers to a PARAM_EXEC parameter that
+ * changes between executions of the node: a Nested Loop parameter or a
+ * parameter of a correlated SubPlan.  Requires ctx->fixed_params to hold
+ * the parameters set by the node's ancestors.
+ *
+ * The parameters collected by collect_fixed_params() do not count: they are
+ * set once per query or only signal a rescan.  A non-parameterised scan that
+ * is rescanned rereads the same pages: a different class of planning error,
+ * not measured by f_reread.
+ */
+static bool
+node_parameterised(PlanState *pstate, PlanEstimatorContext *ctx)
+{
+	return bms_nonempty_difference(pstate->plan->extParam,
+								   ctx->fixed_params);
+}
+
+/*
+ * Returns the page accesses of the SubPlans of a node that refs refers to,
+ * and of its bitmap subtree for a Bitmap Heap Scan: see node_expr_refs().
+ *
+ * One SubPlan may have several SubPlanStates, e.g. one in the Recheck Cond
+ * of a Bitmap Heap Scan and one in the Index Cond of its Bitmap Index Scan.
+ * They share one planstate, so each plan_id is counted once, via *seen.
+ */
+static double
+subplan_accesses(PlanState *pstate, NodeExprRefs *refs, Bitmapset **seen)
+{
+	double		accesses = 0.;
+	PlanState **plans = NULL;
+	int			nplans = 0;
+
+	foreach_node(SubPlanState, sps, pstate->subPlan)
+	{
+		int			plan_id = sps->subplan->plan_id;
+
+		if (bms_is_member(plan_id, refs->subplan_ids) &&
+			!bms_is_member(plan_id, *seen))
+		{
+			accesses += node_page_accesses(sps->planstate);
+			*seen = bms_add_member(*seen, plan_id);
+		}
+	}
+
+	switch (nodeTag(pstate))
+	{
+		case T_BitmapHeapScanState:
+			plans = &outerPlanState(pstate);
+			nplans = 1;
+			break;
+		case T_BitmapAndState:
+			plans = ((BitmapAndState *) pstate)->bitmapplans;
+			nplans = ((BitmapAndState *) pstate)->nplans;
+			break;
+		case T_BitmapOrState:
+			plans = ((BitmapOrState *) pstate)->bitmapplans;
+			nplans = ((BitmapOrState *) pstate)->nplans;
+			break;
+		default:
+			/* Bitmap Index Scan, or not a bitmap node: no bitmap children */
+			break;
+	}
+
+	for (int i = 0; i < nplans; i++)
+		accesses += subplan_accesses(plans[i], refs, seen);
+
+	return accesses;
+}
+
+/*
+ * Returns the page accesses of the InitPlans that this executed plan node
+ * evaluated, and marks them charged.
+ *
+ * An InitPlan is evaluated lazily, by the first expression that reads one of
+ * its outputs, wherever the InitPlan is attached: usually to the top node of
+ * its query level.  Its buffer accesses then fall inside the ExecProcNode()
+ * call of the node that evaluated it, and inflate that node's A.  The plan
+ * tree is walked children first, which is the order in which a node and its
+ * children first evaluate their expressions, so the first node referring to
+ * an InitPlan's output is taken as the one that evaluated it.  A correlated
+ * InitPlan is recomputed on every call, but by the same node.
+ *
+ * Hash Join builds its inner side before it reads the outer one, so when
+ * both sides refer to the same InitPlan output (e.g. through equivalence
+ * classes) the outer side is charged instead of the inner one.
+ */
+static double
+charge_initplans(NodeExprRefs *refs, PlanEstimatorContext *ctx)
+{
+	double		accesses = 0.;
+
+	foreach_ptr(PendingInitPlan, pending, ctx->initplans)
+	{
+		if (pending->charged)
+			continue;
+
+		foreach_int(setparam, pending->sps->subplan->setParam)
+		{
+			if (bms_is_member(setparam, refs->paramids))
+			{
+				accesses += node_page_accesses(pending->sps->planstate);
+				pending->charged = true;
+				break;
+			}
+		}
+	}
+
+	return accesses;
+}
+
+/*
+ * Raises ctx->f_reread to the factor of one executed plan node, if the node
+ * is a parameterised scan of a table with known relpages.  See f_reread in
+ * plan_error.h.
+ */
+static void
+reread_node(PlanState *pstate, PlanEstimatorContext *ctx,
+			NodeExprRefs *refs, double initplan_accesses)
+{
+	double		accesses;
+	double		pages;
+	double		factor;
+	Bitmapset  *seen = NULL;
+
+	if (!ctx->has_buffers)
+		return;
+
+	pages = scan_heap_pages(pstate);
+	if (pages <= 0.)
+		return;
+
+	/*
+	 * Not even a zero for a non-parameterised scan: rr_avg must average over
+	 * parameterised scans only.
+	 */
+	if (!node_parameterised(pstate, ctx))
+		return;
+
+	/*
+	 * The node's instrumentation includes its child Bitmap Index Scans, which
+	 * belong to the parameterised access, and the SubPlans and InitPlans the
+	 * node evaluated, which do not: their scans are evaluated as nodes of
+	 * their own.  Only the ones in refs were evaluated inside the node's
+	 * ExecProcNode(): see node_expr_refs().
+	 */
+	accesses = node_page_accesses(pstate) - initplan_accesses -
+		subplan_accesses(pstate, refs, &seen);
+	accesses = Max(accesses, 0.);
+
+	/*
+	 * (A / P) * (A / A_query).  A query that touched no page at all, e.g. a
+	 * TABLESAMPLE SYSTEM (0) scan below a Function Scan, still had a
+	 * parameterised scan: its A is 0 too, and so is the factor.
+	 */
+	if (ctx->page_accesses > 0)
+		factor = (accesses / pages) * (accesses / (double) ctx->page_accesses);
+	else
+		factor = 0.;
+
+	/* f_reread starts at -1: the first qualifying node makes it defined */
+	if (factor > ctx->f_reread)
+		ctx->f_reread = factor;
+}
+
+/*
+ * prediction_walker
+ *		planstate_tree_walker() callback: walks the subtree, then folds the
+ *		node into the PlanEstimatorContext passed as context.  Always returns
+ *		false, so that the whole tree is visited.
+ */
 static bool
 prediction_walker(PlanState *pstate, void *context)
 {
@@ -37,6 +508,13 @@ prediction_walker(PlanState *pstate, void *context)
 	ctx->counter++;
 
 	tmp_counter = ctx->counter;
+
+	/*
+	 * Before descending: node_parameterised() of the scans below must know
+	 * the parameters this node sets for them.
+	 */
+	collect_fixed_params(pstate, ctx);
+
 	planstate_tree_walker(pstate, prediction_walker, context);
 
 	/* The SubPlan factor is a time ratio: nothing to compute without timing */
@@ -131,6 +609,22 @@ prediction_walker(PlanState *pstate, void *context)
 	}
 	else
 		node_time = 0.0;
+
+	/*
+	 * The parameterised scan factor needs buffer usage only, so evaluate it
+	 * before the timing-based early exit below.  InitPlans are charged on
+	 * every executed node, scan or not, so that a later scan is not charged
+	 * an InitPlan that an earlier node evaluated.
+	 */
+	if (nloops > 0.0 && ctx->has_buffers)
+	{
+		NodeExprRefs refs;
+		double		initplan_accesses;
+
+		node_expr_refs(pstate, &refs);
+		initplan_accesses = charge_initplans(&refs, ctx);
+		reread_node(pstate, ctx, &refs, initplan_accesses);
+	}
 
 	if (nloops <= 0.0 || (ctx->has_timing && node_time <= 0.0))
 		/*
@@ -381,6 +875,12 @@ plan_error(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 	 * instrumentation (totaltime, buffer usage) is always present.
 	 */
 	ctx->has_timing = (queryDesc->instrument_options & INSTRUMENT_TIMER) != 0;
+	ctx->has_buffers = (queryDesc->instrument_options & INSTRUMENT_BUFFERS) != 0;
+
+	/* Defined (>= 0) from the first parameterised scan with known relpages */
+	ctx->f_reread = -1.;
+	ctx->fixed_params = NULL;
+	ctx->initplans = NIL;
 
 	ctx->avg_error = 0.;
 	ctx->rms_error = 0.;
@@ -434,6 +934,18 @@ plan_error(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 #else
 	ctx->temp_blks = queryDesc->totaltime->bufusage.temp_blks_written;
 #endif
+
+	/* Relation pages only (no temp blocks): the denominator of f_reread */
+	{
+#if PG_VERSION_NUM >= 190000
+		BufferUsage *qbuf = &queryDesc->query_instr->bufusage;
+#else
+		BufferUsage *qbuf = &queryDesc->totaltime->bufusage;
+#endif
+
+		ctx->page_accesses = qbuf->shared_blks_hit + qbuf->shared_blks_read +
+							 qbuf->local_blks_hit + qbuf->local_blks_read;
+	}
 
 	/*
 	 * Initialize the time-weighted factors: to their running maxima when
