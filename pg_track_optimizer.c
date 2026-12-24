@@ -318,6 +318,13 @@ static PgtoStore mystore = {InvalidOid, NULL, NULL};
 
 static bool exit_callback_registered = false;
 
+/*
+ * Set by this backend when it created the budget segment, i.e. it is the
+ * first backend of any layout version touching the extension since the
+ * postmaster started.  See pgto_remove_stale_files().
+ */
+static bool budget_created_here = false;
+
 static ExecutorStart_hook_type prev_ExecutorStart = NULL;
 static ExecutorEnd_hook_type prev_ExecutorEnd = NULL;
 static ProcessUtility_hook_type prev_ProcessUtility = NULL;
@@ -461,11 +468,12 @@ pgto_file_path(Oid dbOid, bool tmp, char *path)
  * including the single pg_track_optimizer.stat of the versions that kept every
  * database in one file.
  *
- * Called while the root of this version is being created.  There is only one
- * binary, so after a restart nothing but the current version can exist and
- * the files of any other one are dead.  Temporary files of the current version
- * are leftovers of an interrupted flush: no backend of this version can be
- * flushing before its root exists, so remove them too.
+ * Called while the root of this version is being created, if this backend
+ * has also created the budget segment, i.e. right after a start: there is
+ * only one binary, so after a restart nothing but the current version can
+ * exist and the files of any other one are dead.  Temporary files of the
+ * current version are leftovers of an interrupted flush: no backend of this
+ * version can be flushing before its root exists, so remove them too.
  */
 static void
 pgto_remove_stale_files(void)
@@ -516,6 +524,7 @@ pgto_init_budget(void *ptr, void *arg)
 	PgtoBudget *state = (PgtoBudget *) ptr;
 
 	pg_atomic_init_u64(&state->mem, 0);
+	budget_created_here = true;
 }
 
 /*
@@ -553,7 +562,18 @@ pgto_init_root(void *ptr, void *arg)
 	state->dbstate_size = sizeof(PgtoDbState);
 	state->entry_size = sizeof(DSMOptimizerTrackerEntry);
 
-	pgto_remove_stale_files();
+	/*
+	 * Clean up only when this is really the first layout version touching
+	 * the extension since the start.  A root may also be created by a newer
+	 * library loaded without a restart, while backends of another version
+	 * that knows about the budget are still alive and may be flushing their
+	 * own files: those files are left for the next start.  A library older
+	 * than the budget segment cannot be told apart this way; its files are
+	 * removed even if it is still running - it can only ever lose a snapshot
+	 * that no newer version would read.
+	 */
+	if (budget_created_here)
+		pgto_remove_stale_files();
 }
 
 /*
@@ -733,11 +753,15 @@ pgto_store_open(Oid dbOid, bool create, PgtoStore *store)
 	PG_CATCH();
 	{
 		/*
-		 * Something unexpected escaped the load.  Nobody has seen the table,
-		 * so it is safe to destroy it before the error propagates.
+		 * Something unexpected escaped the load.  Do not try to clean the
+		 * table up here: the error may have come from inside a dshash
+		 * operation that still holds one of the table's partition locks,
+		 * and a cleanup scan would wait for that lock forever.  Abandon the
+		 * table instead - nobody has seen it - together with whatever the
+		 * load reserved against the budget: like any abandoned table, it
+		 * stays charged until the restart frees it.  The directory entry
+		 * stays incomplete, and the next opener builds a new table.
 		 */
-		pgto_table_clear_unpublished(tmp.htab);
-		dshash_destroy(tmp.htab);
 		dsa_free(area, state_ptr);
 		PG_RE_THROW();
 	}
@@ -2052,8 +2076,8 @@ error:
  * dbOid=InvalidOid). After the EOF marker, a stored record count is read
  * for verification.
  *
- * The whole file is charged against the shared budget in one step at the
- * end, and refused if it does not fit into what is left of the budget.
+ * Every record is charged against the shared budget as it is read, and the
+ * whole file is refused if it does not fit into what is left of the budget.
  *
  * IMPORTANT: this runs during the ExecutorStart hook (or a function call) of
  * whatever user query happens to touch the database first after a restart.
@@ -2081,6 +2105,7 @@ _load_hash_table(PgtoStore *store)
 	pg_crc32c					stored_crc;
 	char						filename[MAXPGPATH];
 	dshash_table			   *htab = store->htab;
+	uint64						charged;
 
 	pgto_file_path(store->dbOid, false, filename);
 
@@ -2195,17 +2220,26 @@ _load_hash_table(PgtoStore *store)
 		COMP_CRC32C(crc, &len, sizeof(uint32));
 		filepos += nbytes;
 
-		/* Charge the record against the budget before making room for it */
+		/*
+		 * Reserve the record's charge before making room for it.  The budget
+		 * is shared, and other databases may be loading or inserting at the
+		 * same time: reserving atomically, record by record, keeps
+		 * concurrent loads from all passing the check and overshooting it by
+		 * whole files.  Every reservation made here is summed up in 'mem' and
+		 * given back in one step if the load fails.
+		 */
 		cost = entry_memory_cost(len);
-		if (pg_atomic_read_u64(&budget->mem) + mem + cost > memory_limit())
+		charged = pg_atomic_fetch_add_u64(&budget->mem, cost);
+		if (charged + cost > memory_limit())
 		{
+			pg_atomic_fetch_sub_u64(&budget->mem, cost);
 			ereport(WARNING,
 				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
 				 errmsg("[%s] file \"%s\" holds more data than \"%s\" allows ("UINT64_FORMAT" bytes)",
 				 EXTENSION_NAME, filename, "pg_track_optimizer.hash_mem",
 				 memory_limit()),
 				 errdetail("Loading stopped at record %u, which needs "UINT64_FORMAT" bytes on top of the "UINT64_FORMAT" already charged; skip data file load for safety.",
-				 counter, cost, pg_atomic_read_u64(&budget->mem) + mem),
+				 counter, cost, charged),
 				 errhint("raise the limit, remove the file manually or reset statistics in advance")));
 			goto soft_failed_end;
 		}
@@ -2215,6 +2249,7 @@ _load_hash_table(PgtoStore *store)
 		 * optional cache should degrade to an empty table, not abort the
 		 * user query we are riding on.
 		 */
+		mem += cost;
 		disk_entry.query_ptr = dsa_allocate_extended(area, len + 1,
 													 DSA_ALLOC_NO_OOM | DSA_ALLOC_ZERO);
 		if (!DsaPointerIsValid(disk_entry.query_ptr))
@@ -2236,7 +2271,6 @@ _load_hash_table(PgtoStore *store)
 		}
 		COMP_CRC32C(crc, str, len);
 		filepos += nbytes;
-		mem += cost;
 
 		entry = dshash_find_or_insert(htab, &disk_entry.key, &found);
 		if (found)
@@ -2336,9 +2370,11 @@ _load_hash_table(PgtoStore *store)
 
 	FileClose(file);
 
-	/* Charge the whole file at once: see entry_charge() for the pairing */
+	/*
+	 * The memory has been charged record by record; count the entries now.
+	 * See entry_charge() for the pairing.
+	 */
 	pg_atomic_fetch_add_u32(&root->htab_counter, counter);
-	pg_atomic_fetch_add_u64(&budget->mem, mem);
 	elog(LOG, "[%s] %u records loaded from file \"%s\"",
 		 EXTENSION_NAME, counter, filename);
 	return counter;
@@ -2398,6 +2434,9 @@ crc_read_error:
 	/* FALLTHROUGH */
 soft_failed_end:
 	pgto_table_clear_unpublished(htab);
+	/* Give back everything reserved for the records we have just dropped */
+	if (mem > 0)
+		pg_atomic_fetch_sub_u64(&budget->mem, mem);
 end:
 	if (file >= 0)
 		FileClose(file);
@@ -2438,11 +2477,25 @@ pgto_store_flush(PgtoStore *store, bool conditional, bool *skipped)
 	{
 		/*
 		 * Clear the flag before the write: an update racing with the scan
-		 * sets it again and is picked up by a later flush.  A failed write is
-		 * not retried - a voluntary trade-off.
+		 * sets it again and is picked up by a later flush.
 		 */
 		pg_atomic_write_u32(&store->state->need_syncing, 0);
-		counter = _flush_hash_table(store);
+		PG_TRY();
+		{
+			counter = _flush_hash_table(store);
+		}
+		PG_CATCH();
+		{
+			/*
+			 * Nothing reached the disk: re-arm the flag, so that the status
+			 * does not claim the database is synced and the next exiting
+			 * backend tries again.
+			 */
+			pg_atomic_write_u32(&store->state->need_syncing, 1);
+			LWLockRelease(&store->state->lock);
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
 	}
 
 	LWLockRelease(&store->state->lock);
