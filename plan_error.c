@@ -25,13 +25,54 @@
 
 /*
  * An InitPlan seen on the way down the plan tree, waiting for the plan node
- * whose expression evaluated it.  See charge_initplans().
+ * whose expression evaluated it.  See charge_initplans() and
+ * charge_initplan_time().
  */
 typedef struct PendingInitPlan
 {
 	SubPlanState *sps;
-	bool		charged;		/* attributed to a node already */
+
+	/* The node taken as the one that evaluated it, NULL until found */
+	PlanState  *evaluator;
+
+	/*
+	 * Inclusive time of the InitPlan not yet subtracted from the exclusive
+	 * time of any node, msecs; -1 until first needed.
+	 */
+	double		time_left;
 } PendingInitPlan;
+
+/*
+ * Inclusive time of a plan node over all its loops (and, below a Gather, all
+ * its participants), in msecs.  0 without instrumentation.  The caller must
+ * know that per-node timing was collected.
+ */
+static double
+node_incl_time(PlanState *pstate)
+{
+	if (pstate == NULL || pstate->instrument == NULL)
+		return 0.;
+
+	/* Idempotent: the node may be finished already */
+	InstrEndLoop(pstate->instrument);
+
+#if PG_VERSION_NUM >= 190000
+	return INSTR_TIME_IS_ZERO(pstate->instrument->instr.total) ? 0. :
+		INSTR_TIME_GET_MILLISEC(pstate->instrument->instr.total);
+#else
+	return pstate->instrument->total * 1000.;
+#endif
+}
+
+/* Returns the time of an InitPlan still to be subtracted somewhere */
+static double
+initplan_time_left(PendingInitPlan *pending)
+{
+	if (pending->time_left < 0.)
+		pending->time_left = node_incl_time(pending->sps->planstate);
+
+	return pending->time_left;
+}
 
 /*
  * PARAM_EXEC parameters and SubPlans referenced by the expressions that a
@@ -93,7 +134,8 @@ bitmap_expr_refs(Plan *plan, NodeExprRefs *refs)
  * InitPlans they evaluate are part of the node's instrumentation: quals,
  * target list, join quals, a Result's one-time filter, the TABLESAMPLE
  * arguments of a Sample Scan, the TID quals of a Tid Scan or Tid Range Scan,
- * and the index quals of a Bitmap Heap Scan's bitmap subtree.
+ * the index quals of a Bitmap Heap Scan's bitmap subtree, and the parameter
+ * of the WITH query a CTE Scan reads.
  *
  * TABLESAMPLE arguments and TID quals belong here: SampleNext(), TidNext()
  * and TidRangeNext() evaluate them inside the scan's ExecProcNode(), and a
@@ -166,6 +208,16 @@ node_expr_refs(PlanState *pstate, NodeExprRefs *refs)
 		case T_TidRangeScan:
 			expr_refs_walker((Node *) ((TidRangeScan *) plan)->tidrangequals,
 							 refs);
+			break;
+		case T_CteScan:
+
+			/*
+			 * The WITH query is an InitPlan setting cteParam.  A CTE Scan
+			 * pulls its tuples from inside its own ExecProcNode(), so it is an
+			 * evaluator of that InitPlan, whatever its quals refer to.
+			 */
+			refs->paramids = bms_add_member(refs->paramids,
+											((CteScan *) plan)->cteParam);
 			break;
 		default:
 			break;
@@ -280,7 +332,8 @@ collect_fixed_params(PlanState *pstate, PlanEstimatorContext *ctx)
 		PendingInitPlan *pending = palloc(sizeof(PendingInitPlan));
 
 		pending->sps = sps;
-		pending->charged = false;
+		pending->evaluator = NULL;
+		pending->time_left = -1.;
 		ctx->initplans = lappend(ctx->initplans, pending);
 
 		/* The ancestors' parameters are already collected */
@@ -294,7 +347,8 @@ collect_fixed_params(PlanState *pstate, PlanEstimatorContext *ctx)
 
 	/*
 	 * Gather evaluates the InitPlans listed in initParam itself, before it
-	 * starts the workers: no node below gets their buffer accesses.
+	 * starts the workers: no node below gets their buffer accesses or time.
+	 * Claim them now, before the nodes below are walked.
 	 */
 	if (IsA(plan, Gather) || IsA(plan, GatherMerge))
 	{
@@ -303,10 +357,16 @@ collect_fixed_params(PlanState *pstate, PlanEstimatorContext *ctx)
 
 		foreach_ptr(PendingInitPlan, pending, ctx->initplans)
 		{
+			if (pending->evaluator != NULL)
+				continue;
+
 			foreach_int(setparam, pending->sps->subplan->setParam)
 			{
 				if (bms_is_member(setparam, initparam))
-					pending->charged = true;
+				{
+					pending->evaluator = pstate;
+					break;
+				}
 			}
 		}
 	}
@@ -406,9 +466,22 @@ subplan_accesses(PlanState *pstate, NodeExprRefs *refs, Bitmapset **seen)
 	return accesses;
 }
 
+/* Returns true if refs refer to an output of the InitPlan */
+static bool
+initplan_referenced(PendingInitPlan *pending, NodeExprRefs *refs)
+{
+	foreach_int(setparam, pending->sps->subplan->setParam)
+	{
+		if (bms_is_member(setparam, refs->paramids))
+			return true;
+	}
+
+	return false;
+}
+
 /*
- * Returns the page accesses of the InitPlans that this executed plan node
- * evaluated, and marks them charged.
+ * Takes this executed plan node as the evaluator of the InitPlans it refers
+ * to that have none yet, and returns the page accesses of those InitPlans.
  *
  * An InitPlan is evaluated lazily, by the first expression that reads one of
  * its outputs, wherever the InitPlan is attached: usually to the top node of
@@ -424,27 +497,96 @@ subplan_accesses(PlanState *pstate, NodeExprRefs *refs, Bitmapset **seen)
  * classes) the outer side is charged instead of the inner one.
  */
 static double
-charge_initplans(NodeExprRefs *refs, PlanEstimatorContext *ctx)
+charge_initplans(PlanState *pstate, NodeExprRefs *refs,
+				 PlanEstimatorContext *ctx)
 {
 	double		accesses = 0.;
 
 	foreach_ptr(PendingInitPlan, pending, ctx->initplans)
 	{
-		if (pending->charged)
+		if (pending->evaluator != NULL || !initplan_referenced(pending, refs))
 			continue;
 
-		foreach_int(setparam, pending->sps->subplan->setParam)
-		{
-			if (bms_is_member(setparam, refs->paramids))
-			{
-				accesses += node_page_accesses(pending->sps->planstate);
-				pending->charged = true;
-				break;
-			}
-		}
+		accesses += node_page_accesses(pending->sps->planstate);
+		pending->evaluator = pstate;
 	}
 
 	return accesses;
+}
+
+/*
+ * Returns the part of the InitPlans' time that this plan node holds in its
+ * inclusive time without having them as children, at most room msecs, and
+ * subtracts it from their time_left.  charge_initplans() must have been
+ * called for the node.
+ *
+ * The node holds the time of the InitPlans it evaluated: the ones it was
+ * taken as the evaluator of, here or by the Gather case of
+ * collect_fixed_params().  A WITH query is the exception: every CTE Scan
+ * reading it pulls a part of its tuples, in an order the walk cannot know, so
+ * each of them takes what fits in its room, first come first served.
+ *
+ * Whatever no evaluator takes, e.g. the time of an InitPlan whose evaluator
+ * was guessed wrong, is subtracted at the node the InitPlan is attached to:
+ * see release_initplans().  Every InitPlan's time is thus subtracted once, as
+ * the time of a child is.
+ */
+static double
+charge_initplan_time(PlanState *pstate, NodeExprRefs *refs,
+					 PlanEstimatorContext *ctx, double room)
+{
+	double		taken = 0.;
+
+	foreach_ptr(PendingInitPlan, pending, ctx->initplans)
+	{
+		double		time;
+
+		if (pending->evaluator != pstate &&
+			!(pending->sps->subplan->subLinkType == CTE_SUBLINK &&
+			  initplan_referenced(pending, refs)))
+			continue;
+
+		time = Min(initplan_time_left(pending), room - taken);
+		if (time <= 0.)
+			continue;
+
+		pending->time_left -= time;
+		taken += time;
+	}
+
+	Assert(taken >= 0. && taken <= Max(room, 0.));
+	return taken;
+}
+
+/*
+ * Returns the time left of the InitPlans attached to this plan node, which no
+ * evaluator below has taken, and closes them: nothing is left to subtract.
+ */
+static double
+release_initplans(PlanState *pstate, PlanEstimatorContext *ctx)
+{
+	double		time = 0.;
+
+	foreach_node(SubPlanState, sps, pstate->initPlan)
+	{
+		bool		found PG_USED_FOR_ASSERTS_ONLY = false;
+
+		foreach_ptr(PendingInitPlan, pending, ctx->initplans)
+		{
+			if (pending->sps != sps)
+				continue;
+
+			time += initplan_time_left(pending);
+			pending->time_left = 0.;
+			found = true;
+			break;
+		}
+
+		/* collect_fixed_params() registers every InitPlan of the node */
+		Assert(found);
+	}
+
+	return time;
 }
 
 /*
@@ -777,12 +919,17 @@ prediction_walker(PlanState *pstate, void *context)
 	nloops = pstate->instrument->nloops;
 	if (ctx->has_timing)
 	{
-#if PG_VERSION_NUM >= 190000
-		node_time = INSTR_TIME_IS_ZERO(pstate->instrument->instr.total) ? 0.0 :
-						INSTR_TIME_GET_MILLISEC(pstate->instrument->instr.total);
-#else
-		node_time = pstate->instrument->total * 1000.;
-#endif
+		node_time = node_incl_time(pstate);
+
+		/*
+		 * The InitPlans attached to the node were walked as its children, but
+		 * their time is inside the node that evaluated them, which may be any
+		 * node below.  Take them out here: charge_initplan_time() and
+		 * release_initplans() subtract it where it belongs.  Their cost stays:
+		 * the planner charges it to the node they are attached to.
+		 */
+		foreach_node(SubPlanState, sps, pstate->initPlan)
+			children_time -= node_incl_time(sps->planstate);
 	}
 	else
 		node_time = 0.0;
@@ -812,18 +959,33 @@ prediction_walker(PlanState *pstate, void *context)
 	 * The parameterised scan and rescan factors need buffer usage only, so
 	 * evaluate them before the timing-based early exit below.  InitPlans are
 	 * charged on every executed node, scan or not, so that a later scan is
-	 * not charged an InitPlan that an earlier node evaluated.
+	 * not charged an InitPlan that an earlier node evaluated.  Without buffer
+	 * usage the expressions are only looked at when there is an InitPlan
+	 * whose time may have to be moved.
 	 */
-	if (nloops > 0.0 && ctx->has_buffers)
+	if (nloops > 0.0 &&
+		(ctx->has_buffers || (ctx->has_timing && ctx->initplans != NIL)))
 	{
 		NodeExprRefs refs;
 		double		initplan_accesses;
 
 		node_expr_refs(pstate, &refs);
-		initplan_accesses = charge_initplans(&refs, ctx);
-		reread_node(pstate, ctx, &refs, initplan_accesses);
-		rescan_node(pstate, ctx, rescan_base);
+		initplan_accesses = charge_initplans(pstate, &refs, ctx);
+
+		if (ctx->has_buffers)
+		{
+			reread_node(pstate, ctx, &refs, initplan_accesses);
+			rescan_node(pstate, ctx, rescan_base);
+		}
+
+		if (ctx->has_timing)
+			excl_time -= charge_initplan_time(pstate, &refs, ctx, excl_time);
 	}
+
+	if (ctx->has_timing && pstate->initPlan != NIL)
+		excl_time = Max(excl_time - release_initplans(pstate, ctx), 0.);
+
+	Assert(excl_time >= 0.);
 
 	if (nloops <= 0.0 || (ctx->has_timing && node_time <= 0.0))
 		/*
@@ -1179,6 +1341,16 @@ plan_error(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 		ctx->f_join_filter = ctx->f_scan_filter = ctx->f_worst_splan = -1.;
 
 	(void) prediction_walker(pstate, (void *) ctx);
+
+	/*
+	 * Every walked node's inclusive time is subtracted once: from its parent,
+	 * or, for an InitPlan, from its evaluators and its owner.  Without the
+	 * clamps at zero the exclusive times would sum to the root's inclusive
+	 * time; the clamps only add to the sum.  A smaller sum means that a time
+	 * was subtracted twice.
+	 */
+	Assert(!ctx->has_timing ||
+		   ctx->twa_weight >= ctx->subtree_time * (1. - 1e-9) - 1e-9);
 
 	/* Finally, average on the number of nodes */
 	if (ctx->nnodes > 0)

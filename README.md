@@ -37,7 +37,13 @@ same scale as `avg_error`: each lies between the smallest and the largest node
 error, whatever the plan size.  The weights are exclusive, i.e. the node's own
 share without its children:
 - time: the node's execution time over all loops minus that of its children
-  (InitPlans and SubPlans included);
+  (SubPlans included).  An InitPlan is evaluated lazily, inside the node that
+  first reads its output, so its time is subtracted from that node rather
+  than from the node it is attached to; a `Gather` evaluates the ones it
+  passes to its workers itself.  The CTE Scans reading a `WITH` query share
+  its time in the order of a children-first walk, each up to its own time;
+  whatever no evaluator takes stays with the node the InitPlan is attached
+  to;
 - cost: the planner's `total_cost` scaled by the actual number of loops, minus
   the same value of its children.  A `Limit` or `MIN()`/`MAX()` over an
   expensive scan gets almost no weight itself, and the scan gets its own cost.
@@ -621,6 +627,7 @@ differences in plan output across PostgreSQL versions.
 | `expected/subplan_1.out` | PG 17–18 | `SubPlan 1` naming; output via `portable_explain_analyze` |
 | `expected/interface.out` | all versions | No version-specific differences |
 | `expected/reread.out` | all versions | No EXPLAIN output; only counts and comparisons |
+| `expected/weighted_means.out` | all versions | No EXPLAIN output; only orderings and bounds of the weighted metrics, never timing-dependent values |
 
 ## Implementation Notes
 
