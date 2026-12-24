@@ -13,11 +13,12 @@ SELECT mode, entries > 0 AS has_entries,
        mem_used <= pg_size_bytes(current_setting('pg_track_optimizer.hash_mem'))
          AS within_budget,
        dsa_size >= mem_used AS dsa_covers_the_charge,
-       is_synced
+       is_synced,
+       format_version > 0 AS has_format_version
 FROM pg_track_optimizer_status;
-  mode  | has_entries | has_used | within_budget | dsa_covers_the_charge | is_synced 
---------+-------------+----------+---------------+-----------------------+-----------
- forced | t           | t        | t             | t                     | f
+  mode  | has_entries | has_used | within_budget | dsa_covers_the_charge | is_synced | has_format_version 
+--------+-------------+----------+---------------+-----------------------+-----------+--------------------
+ forced | t           | t        | t             | t                     | f         | t
 (1 row)
 
 \d pg_track_optimizer
@@ -110,14 +111,15 @@ FROM pg_track_optimizer_status;
 (1 row)
 
 \d pg_track_optimizer_status
-        View "pgto.pg_track_optimizer_status"
-  Column   |  Type   | Collation | Nullable | Default 
------------+---------+-----------+----------+---------
- mode      | text    |           |          | 
- entries   | bigint  |           |          | 
- mem_used  | bigint  |           |          | 
- dsa_size  | bigint  |           |          | 
- is_synced | boolean |           |          | 
+           View "pgto.pg_track_optimizer_status"
+     Column     |  Type   | Collation | Nullable | Default 
+----------------+---------+-----------+----------+---------
+ mode           | text    |           |          | 
+ entries        | bigint  |           |          | 
+ mem_used       | bigint  |           |          | 
+ dsa_size       | bigint  |           |          | 
+ is_synced      | boolean |           |          | 
+ format_version | integer |           |          | 
 
 -- The schema is forced by the control file: neither an already-installed
 -- extension nor a fresh install may relocate it elsewhere.

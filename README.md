@@ -47,9 +47,9 @@ Queries with high error values are candidates for investigation: missing indexes
 -  **Query logging** - automatically log EXPLAIN for problematic queries
 -  **Persistent storage** - statistics are written to disk when a backend
    exits normally (`auto_flush`) or on an explicit `pg_track_optimizer_flush()`
-   call, and read back the first time shared memory is set up after a
-   server start. After a crash, whatever accumulated since the last flush
-   is lost.
+   call, one file per database, and each database's file is read back the
+   first time that database is touched after a server start. After a crash,
+   whatever accumulated since the last flush is lost.
 -  **No restart to install** - shared memory is allocated on first use, so
    `LOAD` or `session_preload_libraries` is enough; `shared_preload_libraries`
    is optional
@@ -179,11 +179,13 @@ SET pg_track_optimizer.log_min_error = 2.0;
 When a query exceeds this threshold in `normal` mode, its EXPLAIN ANALYZE output is written to the PostgreSQL log file.
 
 #### `pg_track_optimizer.hash_mem`
-Memory budget for the shared memory hash table (default `4MB`). It covers
-everything the table stores: the fixed-size entries *and* the query texts,
+Memory budget for the shared memory hash tables (default `4MB`). It covers
+everything the tables store: the fixed-size entries *and* the query texts,
 which are variable-length and usually the larger half. Changing it requires a
 configuration reload — it governs a cluster-wide resource, so it cannot be set
-per session.
+per session. The budget is one for all databases, and also for every build of
+the library running at once after an upgrade without a restart (see
+[Upgrading without a restart](#upgrading-without-a-restart)).
 
 ```sql
 -- Allow 10MB for query tracking
@@ -200,9 +202,12 @@ Two caveats when sizing it:
   segment, which a `hash_mem` below that cannot reduce. Compare `dsa_size`
   with `mem_used` in `pg_track_optimizer_status` to see the actual ratio for
   your workload.
-- *Lowering* it below what the saved statistics file needs makes the next
-  server start refuse the file — with a warning naming the shortfall — and
-  begin with an empty table. Flush and archive first if the history matters.
+- *Lowering* it below what the saved statistics need makes the next server
+  start refuse a database's file once the budget is spent — with a warning
+  naming the shortfall — and begin that database with an empty table. Flush
+  and archive first if the history matters.
+- Statistics of a dropped database stay in shared memory, and charged
+  against the budget, until the next restart.
 
 #### `pg_track_optimizer.query_text_max_length`
 Caps how many bytes of query text are stored per entry, to bound the DSM
@@ -395,13 +400,17 @@ For detailed documentation of the RStats type including all operators (`+`, `=`,
 -- Save current statistics to disk
 SELECT pg_track_optimizer_flush();
 
--- Clear all tracked statistics
+-- Clear the tracked statistics of the current database
 SELECT pg_track_optimizer_reset();
 ```
 
-Statistics live in shared memory until `pg_track_optimizer_reset()` is called or PostgreSQL shuts down. With `auto_flush` on (the default) every normally exiting backend writes them to disk, and the file is loaded back when the shared segment is first created after a start, so a clean restart loses nothing; a crash loses whatever accumulated since the last flush. Use `pg_track_optimizer_flush()` to save a snapshot explicitly, e.g. before maintenance.
+Statistics live in shared memory until `pg_track_optimizer_reset()` is called or PostgreSQL shuts down. Every database has its own hash table and its own file, `pg_stat_tmp/pg_track_optimizer.<version>.<database oid>.stat`. With `auto_flush` on (the default) every normally exiting backend writes its own database's file, and a database's file is loaded back the first time that database is touched after a start, so a clean restart loses nothing; a crash loses whatever accumulated since the last flush. Use `pg_track_optimizer_flush()` to save a snapshot of every database explicitly, e.g. before maintenance. `pg_track_optimizer_reset()` clears the current database only. `DROP DATABASE` removes the dropped database's file and its statistics disappear from `pg_track_optimizer()` at once.
 
-The file carries a format version. A build whose hash table entry has a different layout refuses the file at start and begins with an empty table; the file itself stays until the next flush overwrites it. Builds that change the layout bump the version, so on an upgrade or a rollback across such a build, archive a copy of the file first if the history matters.
+The file name carries the version of the data layout (`format_version` in `pg_track_optimizer_status`). Builds that change the layout of the files or of the shared memory bump the version; at start, files of any other version are removed, so on an upgrade or a rollback across such a build the statistics start empty. Archive a copy of the files first if the history matters.
+
+#### Upgrading without a restart
+
+The shared memory of the extension is named after the data layout version too. After a package upgrade without a restart, backends that load the new library (`LOAD`, `session_preload_libraries`, the first call of one of its functions) create and use their own shared memory and files, while backends that loaded the old library keep theirs, until the restart. Each build sees only its own statistics; the memory budget is shared. With `shared_preload_libraries` this cannot happen: every backend inherits the library loaded by the postmaster.
 
 > **Note**: Both `pg_track_optimizer_flush()` and `pg_track_optimizer_reset()` require superuser privileges.
 
@@ -415,18 +424,19 @@ SELECT * FROM pg_track_optimizer_status;
 
 **Example output:**
 ```
-  mode  | entries | mem_used | dsa_size | is_synced
---------+---------+----------+----------+-----------
- normal |     412 |   671744 |  1048576 | f
+  mode  | entries | mem_used | dsa_size | is_synced | format_version
+--------+---------+----------+----------+-----------+----------------
+ normal |     412 |   671744 |  1048576 | f         |       20261224
 ```
 
 | Column | Type | Description |
 |--------|------|-------------|
 | `mode` | text | Current tracking mode: `disabled`, `normal`, or `forced` |
-| `entries` | bigint | Number of queries currently tracked |
-| `mem_used` | bigint | Bytes of the `hash_mem` budget charged to those entries, query texts included |
-| `dsa_size` | bigint | Shared memory the extension really occupies: `mem_used` plus allocator overhead |
-| `is_synced` | boolean | Whether current statistics have been flushed to disk (`true` = synced, `false` = pending changes) |
+| `entries` | bigint | Number of queries currently tracked, all databases |
+| `mem_used` | bigint | Bytes of the `hash_mem` budget charged, query texts included. One budget for all databases and all library builds running at once; statistics of dropped databases stay charged until restart |
+| `dsa_size` | bigint | Shared memory the extension really occupies: the charge plus allocator overhead |
+| `is_synced` | boolean | Whether the statistics of every database have been flushed to disk (`true` = synced, `false` = pending changes) |
+| `format_version` | integer | Version of the data layout (shared memory and files) used by the library loaded in this backend |
 
 This is useful for:
 - Verifying the extension is enabled and in the expected mode
