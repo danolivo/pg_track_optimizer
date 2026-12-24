@@ -59,7 +59,7 @@ PG_MODULE_MAGIC_EXT(
 );
 #endif
 
-#define DATATBL_NCOLS	(18)
+#define DATATBL_NCOLS	(19)
 
 /* INJECTION_POINT() grew a second argument in PostgreSQL 18 */
 #if PG_VERSION_NUM >= 180000
@@ -141,6 +141,7 @@ typedef struct DSMOptimizerTrackerEntry
 	RStats					f_scan_filter;	/* Maximum nfiltered1 for leaf nodes in the query plan */
 	RStats					f_worst_splan;	/* Worst SubPlan factor: (nloops/log(nloops+1)) * (time/total_time) */
 	RStats					f_reread;		/* Parameterised scan factor */
+	RStats					f_rescan;		/* Non-parameterised rescan factor */
 	RStats					njoins;			/* Number of JOIN nodes per execution - running stats */
 	int64					nexecs;				/* Number of executions tracked */
 
@@ -233,8 +234,8 @@ static const struct config_enum_entry format_options[] = {
  *   matches the historical behaviour metric-wise.
  * - FULL: adds per-node INSTRUMENT_BUFFERS and includes buffer usage in the
  *   logged EXPLAIN output.  The per-node buffer counters feed only the
- *   parameterised scan factor (f_reread); block statistics come from the
- *   query-level instrumentation.
+ *   parameterised scan and rescan factors (f_reread, f_rescan); block
+ *   statistics come from the query-level instrumentation.
  *
  * A level is a minimum, not a filter: the metrics follow the instrumentation
  * the query actually has, so a user's EXPLAIN (ANALYZE, BUFFERS) at a lower
@@ -672,6 +673,7 @@ store_data(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 		rstats_set_empty(&entry->f_scan_filter);
 		rstats_set_empty(&entry->f_worst_splan);
 		rstats_set_empty(&entry->f_reread);
+		rstats_set_empty(&entry->f_rescan);
 		rstats_set_empty(&entry->njoins);
 
 		entry->nexecs = 0;
@@ -747,6 +749,13 @@ store_data(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 	 */
 	if (ctx->f_reread >= 0.)
 		rstats_add_value(&entry->f_reread, ctx->f_reread);
+
+	/*
+	 * -1 without per-node buffer usage or without a non-parameterised scan
+	 * executed more than once: no sample either.
+	 */
+	if (ctx->f_rescan >= 0.)
+		rstats_add_value(&entry->f_rescan, ctx->f_rescan);
 	Assert(ctx->njoins >= 0);
 	rstats_add_value(&entry->njoins, (double) ctx->njoins);
 
@@ -1065,6 +1074,20 @@ pg_track_optimizer(PG_FUNCTION_ARGS)
 
 	InitMaterializedSRF(fcinfo, 0);
 
+	/*
+	 * The library and the installed SQL definition are versioned separately,
+	 * and columns have been added without a version bump, so an older
+	 * definition may describe fewer columns than are filled in below.  Report
+	 * it before tuplestore_putvalues() reads past its descriptor.
+	 */
+	if (rsinfo->setDesc->natts != DATATBL_NCOLS)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("installed SQL definition of %s() returns %d columns, library expects %d",
+						"pg_track_optimizer", rsinfo->setDesc->natts,
+						DATATBL_NCOLS),
+				 errhint("Recreate the extension with DROP EXTENSION and CREATE EXTENSION.")));
+
 	dshash_seq_init(&stat, htab, false);
 	while ((entry = dshash_seq_next(&stat)) != NULL)
 	{
@@ -1100,6 +1123,7 @@ pg_track_optimizer(PG_FUNCTION_ARGS)
 		values[i++] = RStatsPGetDatum(&entry->f_scan_filter);
 		values[i++] = RStatsPGetDatum(&entry->f_worst_splan);
 		values[i++] = RStatsPGetDatum(&entry->f_reread);
+		values[i++] = RStatsPGetDatum(&entry->f_rescan);
 		values[i++] = RStatsPGetDatum(&entry->njoins);
 
 		values[i++] = Int32GetDatum(entry->evaluated_nodes);
@@ -1312,7 +1336,7 @@ track_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 PG_FUNCTION_INFO_V1(to_flush);
 
 static const uint32 DATA_FILE_HEADER	= 12354678;
-static const uint32 DATA_FORMAT_VERSION = 20261208; /* entry holds f_reread */
+static const uint32 DATA_FORMAT_VERSION = 20261224; /* entry holds f_rescan */
 static const char *DATA_PG_VERSION_STR = PG_VERSION_STR;
 
 #define EXTENSION_NAME "pg_track_optimizer"
@@ -1761,6 +1785,7 @@ _load_hash_table(TODSMRegistry *state)
 		memcpy(&entry->f_scan_filter, &disk_entry.f_scan_filter, sizeof(RStats));
 		memcpy(&entry->f_worst_splan, &disk_entry.f_worst_splan, sizeof(RStats));
 		memcpy(&entry->f_reread, &disk_entry.f_reread, sizeof(RStats));
+		memcpy(&entry->f_rescan, &disk_entry.f_rescan, sizeof(RStats));
 		memcpy(&entry->njoins, &disk_entry.njoins, sizeof(RStats));
 
 		entry->nexecs = disk_entry.nexecs;

@@ -241,6 +241,7 @@ CREATE FUNCTION pg_track_optimizer(
 	OUT f_scan_filter   rstats,
 	OUT f_worst_splan   rstats,
 	OUT f_reread        rstats,
+	OUT f_rescan        rstats,
 	OUT njoins          rstats,
 	OUT evaluated_nodes integer,
 	OUT plan_nodes      integer,
@@ -311,6 +312,11 @@ CREATE VIEW pg_track_optimizer AS SELECT
   t.f_reread -> 'min' AS rr_min, t.f_reread -> 'max' AS rr_max,
   t.f_reread -> 'count' AS rr_cnt,
   t.f_reread -> 'mean' AS rr_avg, t.f_reread -> 'stddev' AS rr_dev,
+
+  /* Non-parameterised rescan factor statistics */
+  t.f_rescan -> 'min' AS rs_min, t.f_rescan -> 'max' AS rs_max,
+  t.f_rescan -> 'count' AS rs_cnt,
+  t.f_rescan -> 'mean' AS rs_avg, t.f_rescan -> 'stddev' AS rs_dev,
 
   /* Number of JOIN nodes statistics */
   t.njoins -> 'min' AS nj_min, t.njoins -> 'max' AS nj_max,

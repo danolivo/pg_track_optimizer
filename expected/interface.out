@@ -81,6 +81,11 @@ FROM pg_track_optimizer_status;
  rr_cnt          | double precision |           |          | 
  rr_avg          | double precision |           |          | 
  rr_dev          | double precision |           |          | 
+ rs_min          | double precision |           |          | 
+ rs_max          | double precision |           |          | 
+ rs_cnt          | double precision |           |          | 
+ rs_avg          | double precision |           |          | 
+ rs_dev          | double precision |           |          | 
  nj_min          | double precision |           |          | 
  nj_max          | double precision |           |          | 
  nj_cnt          | double precision |           |          | 
@@ -118,6 +123,16 @@ FROM pg_track_optimizer_status;
 -- extension nor a fresh install may relocate it elsewhere.
 ALTER EXTENSION pg_track_optimizer SET SCHEMA public;
 ERROR:  extension "pg_track_optimizer" does not support SET SCHEMA
+-- An SQL definition older than the library, with fewer output columns, is
+-- reported instead of being filled past its descriptor.
+CREATE FUNCTION pto_stale_definition(OUT dboid oid, OUT queryid bigint)
+RETURNS SETOF record
+AS '$libdir/pg_track_optimizer', 'pg_track_optimizer'
+LANGUAGE C STRICT VOLATILE;
+SELECT * FROM pto_stale_definition();
+ERROR:  installed SQL definition of pg_track_optimizer() returns 2 columns, library expects 19
+HINT:  Recreate the extension with DROP EXTENSION and CREATE EXTENSION.
+DROP FUNCTION pto_stale_definition;
 SELECT * FROM pg_track_optimizer_reset();
  pg_track_optimizer_reset 
 --------------------------
