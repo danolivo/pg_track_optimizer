@@ -87,7 +87,7 @@ PG_MODULE_MAGIC_EXT(
  * different shared memory layouts but the same file format would write the
  * same file under two unrelated locks.
  */
-#define PGTO_DATA_VERSION	20261225
+#define PGTO_DATA_VERSION	20261226
 
 /* Name of the root DSM segment of this layout version */
 #define PGTO_ROOT_NAME		EXTENSION_NAME "." CppAsString2(PGTO_DATA_VERSION)
