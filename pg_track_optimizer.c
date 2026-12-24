@@ -2268,6 +2268,13 @@ _load_hash_table(PgtoStore *store)
 		filepos += nbytes;
 
 		entry = dshash_find_or_insert(htab, &disk_entry.key, &found);
+
+		/*
+		 * An unexpected ERROR here leaves the partition lock held: see the
+		 * PG_CATCH in pgto_store_open() for why that must not hang.
+		 */
+		PGTO_INJECTION_POINT("pg_track_optimizer-load-entry");
+
 		if (found)
 		{
 			/* Release the lock before the table is cleared */
