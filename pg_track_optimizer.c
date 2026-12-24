@@ -2059,7 +2059,12 @@ _flush_hash_table(PgtoStore *store)
 		goto error;
 	FileClose(file);
 
-	(void) durable_rename(tmpfile, filename, LOG);
+	/*
+	 * A failed rename means nothing reached the file: raise it, so that the
+	 * caller re-arms need_syncing instead of reporting a successful flush.
+	 * The leftover temporary file is truncated by the next flush.
+	 */
+	(void) durable_rename(tmpfile, filename, ERROR);
 	elog(LOG, "[%s] %u records stored in file \"%s\"",
 		 EXTENSION_NAME, counter, filename);
 	return counter;
@@ -2511,9 +2516,13 @@ pgto_store_flush(PgtoStore *store, bool conditional, bool *skipped)
 			 * Nothing reached the disk: re-arm the flag, so that the status
 			 * does not claim the database is synced and the next exiting
 			 * backend tries again.
+			 *
+			 * Do not release the lock here: ereport(ERROR) has reset the
+			 * interrupt holdoff count, and LWLockRelease() of a lock taken
+			 * before the error would trip its assertion.  The error cleanup
+			 * releases it with LWLockReleaseAll(), which handles that.
 			 */
 			pg_atomic_write_u32(&store->state->need_syncing, 1);
-			LWLockRelease(&store->state->lock);
 			PG_RE_THROW();
 		}
 		PG_END_TRY();
@@ -2556,7 +2565,6 @@ to_flush(PG_FUNCTION_ARGS)
 static void
 pto_before_shmem_exit(int code, Datum arg)
 {
-	MemoryContext	oldcontext = CurrentMemoryContext;
 	bool			skipped = false;
 
 	/*
@@ -2589,24 +2597,13 @@ pto_before_shmem_exit(int code, Datum arg)
 	 * by that later flush.  The lock is per database, so flushes of other
 	 * databases never make us skip.
 	 *
-	 * On backend shutdown be more careful and ignore errors.
+	 * No PG_TRY here: we run inside proc_exit(), where ereport() promotes an
+	 * ERROR to FATAL, so nothing could be caught anyway.  A failed write is
+	 * reported as FATAL and the backend finishes exiting; its locks are
+	 * released by ProcKill().  The need_syncing flag stays cleared then, so
+	 * the unsaved changes wait for the next update or an explicit flush.
 	 */
-	PG_TRY();
-	{
-		(void) pgto_store_flush(&mystore, true, &skipped);
-	}
-	PG_CATCH();
-	{
-		/* Just ignore the error, but do not leave the flush lock behind */
-		MemoryContextSwitchTo(oldcontext);
-		FlushErrorState();
-		if (LWLockHeldByMe(&mystore.state->lock))
-			LWLockRelease(&mystore.state->lock);
-		elog(LOG, "[%s] On-shutdown statistic flush has been unsuccessful",
-			 EXTENSION_NAME);
-		return;
-	}
-	PG_END_TRY();
+	(void) pgto_store_flush(&mystore, true, &skipped);
 
 	if (skipped)
 		elog(DEBUG1, "[%s] skipping on-exit flush: another flush is in progress",
