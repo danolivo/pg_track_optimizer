@@ -50,7 +50,13 @@ $node->safe_psql('postgres', 'SELECT pg_track_optimizer_flush();');
 
 # Verify the flush file was created
 my $datadir = $node->data_dir;
-my $flush_file = "$datadir/pg_stat_tmp/pg_track_optimizer.stat";
+# Every database has its own file, named after the data layout version and
+# the database OID.
+my $dboid = $node->safe_psql('postgres',
+	q{SELECT oid FROM pg_database WHERE datname = 'postgres'});
+my $fmtver = $node->safe_psql('postgres',
+	'SELECT format_version FROM pg_track_optimizer_status');
+my $flush_file = "$datadir/pg_stat_tmp/pg_track_optimizer.$fmtver.$dboid.stat";
 ok(-f $flush_file, 'Flush file should exist after flush');
 
 my $file_size = -s $flush_file;

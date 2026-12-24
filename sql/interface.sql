@@ -9,7 +9,8 @@ SELECT mode, entries > 0 AS has_entries,
        mem_used <= pg_size_bytes(current_setting('pg_track_optimizer.hash_mem'))
          AS within_budget,
        dsa_size >= mem_used AS dsa_covers_the_charge,
-       is_synced
+       is_synced,
+       format_version > 0 AS has_format_version
 FROM pg_track_optimizer_status;
 
 \d pg_track_optimizer

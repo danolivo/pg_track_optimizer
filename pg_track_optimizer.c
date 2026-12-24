@@ -68,40 +68,152 @@ PG_MODULE_MAGIC_EXT(
 #define PGTO_INJECTION_POINT(name) INJECTION_POINT(name)
 #endif
 
-typedef struct TODSMRegistry
+#define EXTENSION_NAME "pg_track_optimizer"
+
+/*
+ * Version of the data layout - of BOTH the statistics file format and the
+ * shared memory structures (PgtoRoot, PgtoDirEntry, PgtoDbState and
+ * DSMOptimizerTrackerEntry).  Bump it on any change to any of them.
+ *
+ * The version is part of the name of the root DSM segment and of every
+ * statistics file, so code of one version never meets data of another: after
+ * a package upgrade without a restart, backends that load the new library
+ * (LOAD, session_preload_libraries, a first function call) create and use
+ * their own segment and their own files, while backends still running the
+ * old library keep theirs until the restart.
+ *
+ * One constant for both layouts rather than two on purpose: if a file name
+ * carried only the file format version, two coexisting library versions with
+ * different shared memory layouts but the same file format would write the
+ * same file under two unrelated locks.
+ */
+#define PGTO_DATA_VERSION	20261224
+
+/* Name of the root DSM segment of this layout version */
+#define PGTO_ROOT_NAME		EXTENSION_NAME "." CppAsString2(PGTO_DATA_VERSION)
+
+/*
+ * Name of the memory budget segment.  It is deliberately NOT versioned: the
+ * budget is one for all databases and all coexisting library versions.  The
+ * layout of PgtoBudget is therefore frozen forever - any change to it needs a
+ * new segment name.  The DSM registry's size check would refuse an accidental
+ * change of its size.
+ */
+#define PGTO_BUDGET_NAME	EXTENSION_NAME ".budget"
+
+/* Every statistics file of this layout version starts with this prefix */
+#define PGTO_FILE_PREFIX	EXTENSION_NAME "." CppAsString2(PGTO_DATA_VERSION) "."
+
+/*
+ * The memory budget shared by every database and every library version.
+ * FROZEN: see PGTO_BUDGET_NAME.
+ */
+typedef struct PgtoBudget
 {
-	LWLock				lock;
-	int					tranche_id;
-	dshash_table	   *htab;
+	/*
+	 * Bytes charged to the entries of every hash table: for every entry, the
+	 * fixed-size struct plus the query text it owns.  This is the payload the
+	 * extension asks the allocator for; the DSA adds its own overhead on top,
+	 * so the real footprint runs somewhat above it.
+	 *
+	 * Read without any lock, written only by the backend that completed (or
+	 * removed) the entry being accounted, or by a file load in one step.
+	 * Entries of abandoned tables - of dropped databases and of library
+	 * versions no longer in use - stay charged until the restart frees their
+	 * memory: the charge never claims less than what is really occupied.
+	 */
+	pg_atomic_uint64	mem;
+} PgtoBudget;
+
+/*
+ * Root of the shared state of one layout version.
+ *
+ * Holds one DSA area for everything of this version and a directory that
+ * maps a database OID onto that database's state (see PgtoDbState).  Never
+ * removed: the DSM registry cannot remove a segment, and roots of library
+ * versions no longer in use simply live until the restart.
+ */
+typedef struct PgtoRoot
+{
+	int					tranche_id;			/* for the DSA */
+	int					lock_tranche_id;	/* for the per-database locks */
 	dsa_handle			dsah;
-	dshash_table_handle	dshh;
+	dshash_table_handle	dirh;				/* the directory */
 
 	/*
-	 * An atomic counter keeps track of the number of entries in the hash table.
+	 * Number of entries in the hash tables of every database.
 	 * Usage:
-	 * - Cheap access to the number of elements of the shared HTAB.
-	 * - Use the HTAB dump code to write the number of entries to the file.
-	 * Design choice explanation: should be accessible on read without acquiring
-	 * the HTAB lock (scalability in read). Must be written only under the lock.
-	 * Exception behaviour: in case of an inconsistency detected (it should be
-	 * checked each time we scan the whole HTAB), it must be a FATAL error that
-	 * should cause the HTAB to be reset, along with a descriptive error.
+	 * - Cheap access to the number of elements of the shared tables.
+	 * Design choice explanation: should be accessible on read without
+	 * acquiring any lock (scalability in read). Written together with the
+	 * memory charge, see entry_charge()/entry_release().
 	 */
 	pg_atomic_uint32	htab_counter;
 
 	/*
-	 * DSA bytes charged to the entries currently in the hash table: for every
-	 * entry, the fixed-size struct plus the query text it owns.  This is the
-	 * payload the extension asks the allocator for; the DSA adds its own
-	 * overhead on top, so the real footprint runs somewhat above it.
-	 *
-	 * Same access rules as htab_counter: read without any lock, written only
-	 * by the backend that completed (or removed) the entry being accounted.
+	 * Sizes of the shared structures, compared on attach: a mismatch means
+	 * that a layout was changed without bumping PGTO_DATA_VERSION.
 	 */
-	pg_atomic_uint64	htab_mem;
+	uint32				root_size;
+	uint32				dirent_size;
+	uint32				dbstate_size;
+	uint32				entry_size;
+} PgtoRoot;
 
+/*
+ * Directory entry: database OID -> the database's state.
+ *
+ * 'state' doubles as the entry's validity marker, exactly like query_ptr of a
+ * hash table entry: it is InvalidDsaPointer until the database's table has
+ * been created and its statistics file loaded, and storing the real pointer
+ * is the very last step.  An error midway leaves an entry the next opener
+ * rebuilds.
+ */
+typedef struct PgtoDirEntry
+{
+	Oid					dbOid;		/* hash key */
+	dsa_pointer			state;		/* PgtoDbState */
+} PgtoDirEntry;
+
+/*
+ * Shared state of one database.
+ *
+ * Allocated in the root's DSA and never freed until the restart, so a pointer
+ * to it stays valid for as long as the backend lives: a database's directory
+ * entry may be removed (DROP DATABASE) but its state and its hash table are
+ * only abandoned.  Hash tables are never destroyed at runtime, so no backend
+ * can be left holding a dshash_table pointing at freed memory.
+ */
+typedef struct PgtoDbState
+{
+	Oid					dbOid;
+	dshash_table_handle	htabh;		/* the database's hash table */
+
+	/*
+	 * Serialises the flushes of this database's statistics file.  The load is
+	 * serialised by the directory partition lock instead: it happens before
+	 * the state is published, see pgto_store_open().
+	 */
+	LWLock				lock;
+
+	/* Set under 'lock' by DROP DATABASE: never write this file again */
+	bool				dropped;
+
+	/* The table differs from what is in the file */
 	pg_atomic_uint32	need_syncing;
-} TODSMRegistry;
+} PgtoDbState;
+
+/*
+ * Backend-local handle of one database's statistics: everything the code
+ * working with the data needs, without knowing how the shared objects and the
+ * file are named or found.
+ */
+typedef struct PgtoStore
+{
+	Oid					dbOid;
+	PgtoDbState		   *state;
+	dshash_table	   *htab;
+} PgtoStore;
 
 /*
  * Key for the tracker hash table.
@@ -180,9 +292,31 @@ static const dshash_parameters dsh_params = {
 	LWTRANCHE_PGSTATS_HASH
 };
 
-static TODSMRegistry *shared = NULL;
-static dsa_area *htab_dsa = NULL;
-static dshash_table *htab = NULL;
+static const dshash_parameters dir_params = {
+	sizeof(Oid),
+	sizeof(PgtoDirEntry),
+	dshash_memcmp,
+	dshash_memhash,
+#if PG_VERSION_NUM >= 170000
+	dshash_memcpy,
+#endif
+	LWTRANCHE_PGSTATS_HASH
+};
+
+/* Shared state of this layout version, attached by pgto_attach_root() */
+static PgtoBudget *budget = NULL;
+static PgtoRoot *root = NULL;
+static dsa_area *area = NULL;
+static dshash_table *directory = NULL;
+
+/*
+ * The store of the database this backend is connected to.  Opened once and
+ * kept for the backend's lifetime: MyDatabaseId never changes, and a database
+ * cannot be dropped while a backend is connected to it.
+ */
+static PgtoStore mystore = {InvalidOid, NULL, NULL};
+
+static bool exit_callback_registered = false;
 
 static ExecutorStart_hook_type prev_ExecutorStart = NULL;
 static ExecutorEnd_hook_type prev_ExecutorEnd = NULL;
@@ -286,8 +420,10 @@ effort_instrument_options(void)
 
 void _PG_init(void);
 
-static uint32 _load_hash_table_safe(TODSMRegistry *state);
-static uint32 _flush_hash_table(void);
+static uint32 _load_hash_table(PgtoStore *store);
+static uint32 _flush_hash_table(PgtoStore *store);
+static uint32 pgto_store_flush(PgtoStore *store, bool conditional,
+							   bool *skipped);
 static void pto_before_shmem_exit(int code, Datum arg);
 
 static inline bool
@@ -303,79 +439,443 @@ track_optimizer_enabled(QueryDesc *queryDesc, int eflags)
 	return false;
 }
 
+/* -----------------------------------------------------------------------------
+ *
+ * Shared state: the budget, the versioned root and the per-database stores
+ *
+ * -------------------------------------------------------------------------- */
+
 /*
- * First-time initialization code. Secured by the lock on DSM registry.
+ * Build the name of a database's statistics file (or of its temporary file).
+ * The only place a file name is built.
  */
 static void
-#if PG_VERSION_NUM < 190000
-to_init_shmem(void *ptr)
-#else
-to_init_shmem(void *ptr, void *arg)
-#endif
+pgto_file_path(Oid dbOid, bool tmp, char *path)
 {
-	TODSMRegistry	   *state = (TODSMRegistry *) ptr;
-
-	Assert(htab_dsa == NULL && htab == NULL);
-
-#if PG_VERSION_NUM < 190000
-	LWLockInitialize(&state->lock, LWLockNewTrancheId());
-	state->tranche_id = LWLockNewTrancheId();
-	LWLockRegisterTranche(state->tranche_id, "pgto_dshash_tranche");
-#else
-	LWLockInitialize(&state->lock,
-					 LWLockNewTrancheId("pgto_lock_tranche"));
-	state->tranche_id = LWLockNewTrancheId("pgto_dshash_tranche");
-#endif
-	htab_dsa = dsa_create(state->tranche_id);
-	state->dsah = dsa_get_handle(htab_dsa);
-	dsa_pin(htab_dsa);
-
-	htab = dshash_create(htab_dsa, &dsh_params, 0);
-	state->dshh = dshash_get_hash_table_handle(htab);
-	pg_atomic_init_u32(&state->htab_counter, 0);
-	pg_atomic_init_u64(&state->htab_mem, 0);
-	pg_atomic_init_u32(&state->need_syncing, 0);
-
-	_load_hash_table_safe(state);
+	snprintf(path, MAXPGPATH, "%s/%s%u.%s", PG_STAT_TMP_DIR, PGTO_FILE_PREFIX,
+			 dbOid, tmp ? "tmp" : "stat");
 }
 
 /*
- * Using DSM for shared memory segments we need to check attachment at each
- * point where we are going to use it.
+ * Remove the statistics files that do not belong to this layout version,
+ * including the single pg_track_optimizer.stat of the versions that kept every
+ * database in one file.
+ *
+ * Called while the root of this version is being created.  There is only one
+ * binary, so after a restart nothing but the current version can exist and
+ * the files of any other one are dead.  Temporary files of the current version
+ * are leftovers of an interrupted flush: no backend of this version can be
+ * flushing before its root exists, so remove them too.
  */
 static void
-track_attach_shmem(void)
+pgto_remove_stale_files(void)
+{
+	DIR			   *dir;
+	struct dirent  *de;
+	const char	   *ext_prefix = EXTENSION_NAME ".";
+	const size_t	ext_prefix_len = strlen(ext_prefix);
+	const size_t	cur_prefix_len = strlen(PGTO_FILE_PREFIX);
+
+	dir = AllocateDir(PG_STAT_TMP_DIR);
+	while ((de = ReadDirExtended(dir, PG_STAT_TMP_DIR, LOG)) != NULL)
+	{
+		char	path[MAXPGPATH];
+		size_t	len = strlen(de->d_name);
+
+		if (strncmp(de->d_name, ext_prefix, ext_prefix_len) != 0)
+			continue;
+
+		/* A statistics file of the current version: keep it */
+		if (strncmp(de->d_name, PGTO_FILE_PREFIX, cur_prefix_len) == 0 &&
+			len > 5 && strcmp(de->d_name + len - 5, ".stat") == 0)
+			continue;
+
+		snprintf(path, sizeof(path), "%s/%s", PG_STAT_TMP_DIR, de->d_name);
+		if (unlink(path) < 0)
+			ereport(LOG,
+					(errcode_for_file_access(),
+					 errmsg("[%s] could not remove stale file \"%s\": %m",
+							EXTENSION_NAME, path)));
+		else
+			elog(LOG, "[%s] removed stale file \"%s\"", EXTENSION_NAME, path);
+	}
+	FreeDir(dir);
+}
+
+/*
+ * First-time initialization of the budget segment.  Secured by the lock on
+ * DSM registry.
+ */
+static void
+#if PG_VERSION_NUM < 190000
+pgto_init_budget(void *ptr)
+#else
+pgto_init_budget(void *ptr, void *arg)
+#endif
+{
+	PgtoBudget *state = (PgtoBudget *) ptr;
+
+	pg_atomic_init_u64(&state->mem, 0);
+}
+
+/*
+ * First-time initialization of the root of this layout version.  Secured by
+ * the lock on DSM registry.
+ */
+static void
+#if PG_VERSION_NUM < 190000
+pgto_init_root(void *ptr)
+#else
+pgto_init_root(void *ptr, void *arg)
+#endif
+{
+	PgtoRoot   *state = (PgtoRoot *) ptr;
+
+	Assert(area == NULL && directory == NULL);
+
+#if PG_VERSION_NUM < 190000
+	state->lock_tranche_id = LWLockNewTrancheId();
+	state->tranche_id = LWLockNewTrancheId();
+#else
+	state->lock_tranche_id = LWLockNewTrancheId("pgto_lock_tranche");
+	state->tranche_id = LWLockNewTrancheId("pgto_dshash_tranche");
+#endif
+	area = dsa_create(state->tranche_id);
+	state->dsah = dsa_get_handle(area);
+	dsa_pin(area);
+
+	directory = dshash_create(area, &dir_params, 0);
+	state->dirh = dshash_get_hash_table_handle(directory);
+	pg_atomic_init_u32(&state->htab_counter, 0);
+
+	state->root_size = sizeof(PgtoRoot);
+	state->dirent_size = sizeof(PgtoDirEntry);
+	state->dbstate_size = sizeof(PgtoDbState);
+	state->entry_size = sizeof(DSMOptimizerTrackerEntry);
+
+	pgto_remove_stale_files();
+}
+
+/*
+ * Attach to the budget and to the root of this layout version, creating them
+ * on first use.  Using DSM for shared memory segments we need to check
+ * attachment at each point where we are going to use it.
+ */
+static void
+pgto_attach_root(void)
 {
 	bool			found;
 	MemoryContext	mctx;
 
-	if (htab != NULL)
+	if (directory != NULL)
 		return;
 
 	mctx = MemoryContextSwitchTo(TopMemoryContext);
 
 #if PG_VERSION_NUM < 190000
-	shared = GetNamedDSMSegment("pg_track_optimizer",
-								   sizeof(TODSMRegistry),
-								   to_init_shmem,
-								   &found);
+	budget = GetNamedDSMSegment(PGTO_BUDGET_NAME, sizeof(PgtoBudget),
+								pgto_init_budget, &found);
+	root = GetNamedDSMSegment(PGTO_ROOT_NAME, sizeof(PgtoRoot),
+							  pgto_init_root, &found);
 #else
-	shared = GetNamedDSMSegment("pg_track_optimizer",
-								   sizeof(TODSMRegistry),
-								   to_init_shmem,
-								   &found, NULL);
+	budget = GetNamedDSMSegment(PGTO_BUDGET_NAME, sizeof(PgtoBudget),
+								pgto_init_budget, &found, NULL);
+	root = GetNamedDSMSegment(PGTO_ROOT_NAME, sizeof(PgtoRoot),
+							  pgto_init_root, &found, NULL);
 #endif
 
 	if (found)
 	{
-		Assert(shared->dshh != DSHASH_HANDLE_INVALID);
+		/*
+		 * The segment name carries PGTO_DATA_VERSION, so a mismatch here means
+		 * a layout was changed without bumping it.  Refuse to read foreign
+		 * data rather than corrupt it.
+		 */
+		if (root->root_size != sizeof(PgtoRoot) ||
+			root->dirent_size != sizeof(PgtoDirEntry) ||
+			root->dbstate_size != sizeof(PgtoDbState) ||
+			root->entry_size != sizeof(DSMOptimizerTrackerEntry))
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("[%s] shared memory segment \"%s\" has an unexpected layout",
+							EXTENSION_NAME, PGTO_ROOT_NAME),
+					 errdetail("The data layout was changed without a change of the data version.")));
 
-		htab_dsa = dsa_attach(shared->dsah);
-		/* Attach to existing hash table */
-		htab = dshash_attach(htab_dsa, &dsh_params, shared->dshh, NULL);
+		Assert(root->dirh != DSHASH_HANDLE_INVALID);
+		area = dsa_attach(root->dsah);
+		directory = dshash_attach(area, &dir_params, root->dirh, NULL);
 	}
 
-	dsa_pin_mapping(htab_dsa);
+	dsa_pin_mapping(area);
+
+#if PG_VERSION_NUM < 190000
+	LWLockRegisterTranche(root->lock_tranche_id, "pgto_lock_tranche");
+	LWLockRegisterTranche(root->tranche_id, "pgto_dshash_tranche");
+#endif
+
+	MemoryContextSwitchTo(mctx);
+}
+
+/*
+ * Remove every entry of a table that was never published: no other backend
+ * can see it, and nothing in it has been charged to the budget.
+ */
+static void
+pgto_table_clear_unpublished(dshash_table *htab)
+{
+	dshash_seq_status			stat;
+	DSMOptimizerTrackerEntry   *entry;
+
+	dshash_seq_init(&stat, htab, true);
+	while ((entry = dshash_seq_next(&stat)) != NULL)
+	{
+		if (DsaPointerIsValid(entry->query_ptr))
+			dsa_free(area, entry->query_ptr);
+		dshash_delete_current(&stat);
+	}
+	dshash_seq_term(&stat);
+}
+
+/*
+ * Fill a store for the given database state.  The local dshash_table is
+ * allocated in the current memory context.
+ */
+static void
+pgto_store_attach(PgtoDbState *state, PgtoStore *store)
+{
+	store->htab = dshash_attach(area, &dsh_params, state->htabh, NULL);
+	store->dbOid = state->dbOid;
+	store->state = state;
+}
+
+/*
+ * Open the store of a database.
+ *
+ * If the database has no state yet and 'create' is true, create its hash
+ * table and load its statistics file.  That happens while holding the
+ * exclusive lock of the directory partition, before the state is published:
+ * backends of the same database wait for the load to finish, and nobody can
+ * flush a table nobody can see yet.  Other databases whose OIDs fall into the
+ * same partition wait too - once per database per restart.
+ *
+ * The store is filled only on success; an error leaves it untouched.  Local
+ * structures are allocated in the current memory context.
+ *
+ * Returns false if the database has no state and 'create' is false.
+ */
+static bool
+pgto_store_open(Oid dbOid, bool create, PgtoStore *store)
+{
+	PgtoDirEntry   *de;
+	PgtoDbState	   *state;
+	dsa_pointer		state_ptr;
+	PgtoStore		tmp;
+	bool			found;
+
+	Assert(directory != NULL && OidIsValid(dbOid));
+
+	de = dshash_find(directory, &dbOid, false);
+	if (de != NULL)
+	{
+		state_ptr = de->state;
+		dshash_release_lock(directory, de);
+
+		if (DsaPointerIsValid(state_ptr))
+		{
+			pgto_store_attach(dsa_get_address(area, state_ptr), store);
+			return true;
+		}
+	}
+
+	if (!create)
+		return false;
+
+	de = dshash_find_or_insert(directory, &dbOid, &found);
+	if (!found)
+		/* Uninitialized memory: mark the entry incomplete first */
+		de->state = InvalidDsaPointer;
+
+	if (DsaPointerIsValid(de->state))
+	{
+		/* Somebody built it between our two lookups */
+		state_ptr = de->state;
+		dshash_release_lock(directory, de);
+		pgto_store_attach(dsa_get_address(area, state_ptr), store);
+		return true;
+	}
+
+	/*
+	 * Build the database's state.  We hold the exclusive partition lock; an
+	 * error from here on leaves the directory entry incomplete, and the next
+	 * opener builds it again.
+	 */
+	state_ptr = dsa_allocate0(area, sizeof(PgtoDbState));
+	state = (PgtoDbState *) dsa_get_address(area, state_ptr);
+	state->dbOid = dbOid;
+	LWLockInitialize(&state->lock, root->lock_tranche_id);
+	state->dropped = false;
+	pg_atomic_init_u32(&state->need_syncing, 0);
+
+	/*
+	 * If this throws, the state chunk above leaks: a few dozen bytes until the
+	 * restart, after an out-of-memory error.  Not worth a PG_TRY of its own.
+	 */
+	tmp.dbOid = dbOid;
+	tmp.state = state;
+	tmp.htab = dshash_create(area, &dsh_params, 0);
+	state->htabh = dshash_get_hash_table_handle(tmp.htab);
+
+	PG_TRY();
+	{
+		/* Failures inside are soft: they leave the table empty */
+		(void) _load_hash_table(&tmp);
+	}
+	PG_CATCH();
+	{
+		/*
+		 * Something unexpected escaped the load.  Nobody has seen the table,
+		 * so it is safe to destroy it before the error propagates.
+		 */
+		pgto_table_clear_unpublished(tmp.htab);
+		dshash_destroy(tmp.htab);
+		dsa_free(area, state_ptr);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	/* This store publishes the database - keep it last */
+	de->state = state_ptr;
+	dshash_release_lock(directory, de);
+
+	*store = tmp;
+	return true;
+}
+
+/*
+ * Release a store opened for a foreign database.  The backend's own store is
+ * kept for its lifetime.
+ */
+static void
+pgto_store_close(PgtoStore *store)
+{
+	if (store->htab == NULL || store->htab == mystore.htab)
+		return;
+
+	dshash_detach(store->htab);
+	store->htab = NULL;
+	store->state = NULL;
+	store->dbOid = InvalidOid;
+}
+
+/*
+ * Open, for a database state found in the directory, the store to work with:
+ * the backend's own store if it is ours, a transient one otherwise.  Close it
+ * with pgto_store_close().
+ */
+static void
+pgto_store_for_state(PgtoDbState *state, PgtoStore *store)
+{
+	if (mystore.state == state)
+		*store = mystore;
+	else
+		pgto_store_attach(state, store);
+}
+
+/*
+ * Collect the states of every database of this layout version.
+ *
+ * The directory is released before the caller touches any table, so the
+ * directory lock is never held while waiting for a table lock: see the lock
+ * order in pgto_store_open().  The states themselves stay valid forever.
+ */
+static List *
+pgto_collect_states(void)
+{
+	dshash_seq_status	stat;
+	PgtoDirEntry	   *de;
+	List			   *states = NIL;
+
+	Assert(directory != NULL);
+
+	dshash_seq_init(&stat, directory, false);
+	while ((de = dshash_seq_next(&stat)) != NULL)
+	{
+		if (DsaPointerIsValid(de->state))
+			states = lappend(states, dsa_get_address(area, de->state));
+	}
+	dshash_seq_term(&stat);
+
+	return states;
+}
+
+/*
+ * Forget a database that DROP DATABASE has just removed: delete its directory
+ * entry, so that a database reusing the OID starts from scratch instead of
+ * inheriting stale statistics, and unlink its file, so that the data does not
+ * come back after a restart.
+ *
+ * The hash table is abandoned, not destroyed: its memory - and its charge
+ * against the budget - is given back by the restart.  No scan, no attach.
+ *
+ * A late on-exit flush of the dropped database cannot resurrect the file:
+ * its backends run their before_shmem_exit callbacks before leaving the
+ * ProcArray, and dropdb() waits for them to leave.  A cluster-wide flush that
+ * collected the state before the directory entry went away is stopped by the
+ * 'dropped' flag, set under the same lock that every flush takes.
+ */
+static void
+pgto_store_drop(Oid dbOid)
+{
+	PgtoDirEntry   *de;
+	PgtoDbState	   *state = NULL;
+	char			path[MAXPGPATH];
+
+	pgto_attach_root();
+
+	de = dshash_find(directory, &dbOid, true);
+	if (de != NULL)
+	{
+		if (DsaPointerIsValid(de->state))
+			state = (PgtoDbState *) dsa_get_address(area, de->state);
+		dshash_delete_entry(directory, de);
+	}
+
+	if (state != NULL)
+	{
+		LWLockAcquire(&state->lock, LW_EXCLUSIVE);
+		state->dropped = true;
+	}
+
+	pgto_file_path(dbOid, false, path);
+	if (unlink(path) < 0 && errno != ENOENT)
+		ereport(WARNING,
+				(errcode_for_file_access(),
+				 errmsg("[%s] could not remove file \"%s\": %m",
+						EXTENSION_NAME, path)));
+
+	if (state != NULL)
+		LWLockRelease(&state->lock);
+}
+
+/*
+ * Attach to the shared state and open the store of the database this backend
+ * is connected to.
+ */
+static void
+track_attach_shmem(void)
+{
+	MemoryContext	mctx;
+
+	if (mystore.htab != NULL)
+		return;
+
+	pgto_attach_root();
+
+	if (!OidIsValid(MyDatabaseId))
+		return;
+
+	mctx = MemoryContextSwitchTo(TopMemoryContext);
+	(void) pgto_store_open(MyDatabaseId, true, &mystore);
 	MemoryContextSwitchTo(mctx);
 
 	/*
@@ -383,11 +883,13 @@ track_attach_shmem(void)
 	 * in _PG_init() is not enough: under shared_preload_libraries _PG_init()
 	 * runs in the postmaster only, whose on_exit callbacks are cleared in
 	 * forked children (and the postmaster itself fails the IsUnderPostmaster
-	 * check in the callback), so auto_flush would never fire anywhere.  This
-	 * function runs once per backend - the htab test above short-circuits
-	 * all later calls - which is exactly the registration point we need.
+	 * check in the callback), so auto_flush would never fire anywhere.
 	 */
-	before_shmem_exit(pto_before_shmem_exit, (Datum) 0);
+	if (!exit_callback_registered)
+	{
+		before_shmem_exit(pto_before_shmem_exit, (Datum) 0);
+		exit_callback_registered = true;
+	}
 }
 
 /*
@@ -524,7 +1026,7 @@ entry_memory_cost(Size len)
 static bool
 memory_available(uint64 cost)
 {
-	return pg_atomic_read_u64(&shared->htab_mem) + cost <= memory_limit();
+	return pg_atomic_read_u64(&budget->mem) + cost <= memory_limit();
 }
 
 /*
@@ -538,8 +1040,8 @@ memory_available(uint64 cost)
 static void
 entry_charge(uint64 cost)
 {
-	pg_atomic_fetch_add_u32(&shared->htab_counter, 1);
-	pg_atomic_fetch_add_u64(&shared->htab_mem, cost);
+	pg_atomic_fetch_add_u32(&root->htab_counter, 1);
+	pg_atomic_fetch_add_u64(&budget->mem, cost);
 }
 
 static void
@@ -547,8 +1049,8 @@ entry_release(uint64 cost)
 {
 	uint64		before;
 
-	pg_atomic_fetch_sub_u32(&shared->htab_counter, 1);
-	before = pg_atomic_fetch_sub_u64(&shared->htab_mem, cost);
+	pg_atomic_fetch_sub_u32(&root->htab_counter, 1);
+	before = pg_atomic_fetch_sub_u64(&budget->mem, cost);
 
 	/*
 	 * An underflow here would not be a cosmetic accounting error: it makes
@@ -559,7 +1061,7 @@ entry_release(uint64 cost)
 	Assert(before >= cost);
 
 	if (unlikely(before < cost))
-		pg_atomic_write_u64(&shared->htab_mem, 0);
+		pg_atomic_write_u64(&budget->mem, 0);
 }
 
 /*
@@ -574,8 +1076,13 @@ store_data(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 	DSMOptimizerTrackerKey		key;
 	bool						found;
 	size_t						querylen = -2;
+	dshash_table			   *htab = mystore.htab;
 
-	Assert(htab != NULL && queryDesc->plannedstmt->queryId != UINT64CONST(0));
+	Assert(queryDesc->plannedstmt->queryId != UINT64CONST(0));
+
+	/* No database to store into: nothing to do */
+	if (htab == NULL)
+		return false;
 
 	if (!(ctx->avg_error >= log_min_error || track_mode == TRACK_MODE_FORCED))
 		return false;
@@ -688,9 +1195,9 @@ store_data(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 		PGTO_INJECTION_POINT("pg_track_optimizer-query-text-alloc");
 
 		Assert(querylen >= 0);
-		query_ptr = dsa_allocate0(htab_dsa, querylen + 1);
+		query_ptr = dsa_allocate0(area, querylen + 1);
 		Assert(DsaPointerIsValid(query_ptr));
-		strptr = (char *) dsa_get_address(htab_dsa, query_ptr);
+		strptr = (char *) dsa_get_address(area, query_ptr);
 		strlcpy(strptr, queryDesc->sourceText, querylen + 1);
 
 		/* This store completes the entry - keep it last */
@@ -769,7 +1276,7 @@ store_data(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 	 * entry was just created or merely updated.  Tracked accumulations on
 	 * existing entries must reach the disk on exit just like new entries.
 	 */
-	pg_atomic_write_u32(&shared->need_syncing, 1);
+	pg_atomic_write_u32(&mystore.state->need_syncing, 1);
 
 	dshash_release_lock(htab, entry);
 
@@ -906,9 +1413,10 @@ _PG_init(void)
 							 NULL);
 
 	DefineCustomIntVariable("pg_track_optimizer.hash_mem",
-							"Maximum size of DSM memory for the hash table",
-							"Bounds the entries and the query texts together; "
-							"new queries stop being tracked once it is spent",
+							"Maximum size of DSM memory for the hash tables",
+							"Bounds the entries and the query texts of all "
+							"databases together; new queries stop being "
+							"tracked once it is spent",
 							&hash_mem,
 							4096,
 							0, INT_MAX,
@@ -981,13 +1489,15 @@ Datum
 pg_track_optimizer_status(PG_FUNCTION_ARGS)
 {
 	TupleDesc	tupdesc;
-	Datum		values[5];
-	bool		nulls[5];
+	Datum		values[6];
+	bool		nulls[6];
 	HeapTuple	tuple;
 	const char *mode_str;
 	uint32		entries;
 	uint64		mem_used;
-	bool		is_synced;
+	bool		is_synced = true;
+	List	   *states;
+	ListCell   *lc;
 
 	track_attach_shmem();
 
@@ -1012,12 +1522,27 @@ pg_track_optimizer_status(PG_FUNCTION_ARGS)
 	 * Budget accounting.  The two atomics are read separately, so a
 	 * concurrent insert may be reflected in one and not yet in the other;
 	 * this is a status report, not a consistent snapshot.
+	 *
+	 * The scopes differ on purpose: mem_used is the one budget of every
+	 * database and every library version (see PgtoBudget), while entries and
+	 * dsa_size describe this layout version, all databases.
 	 */
-	entries = pg_atomic_read_u32(&shared->htab_counter);
-	mem_used = pg_atomic_read_u64(&shared->htab_mem);
+	entries = pg_atomic_read_u32(&root->htab_counter);
+	mem_used = pg_atomic_read_u64(&budget->mem);
 
-	/* Check sync status */
-	is_synced = (pg_atomic_read_u32(&shared->need_syncing) == 0);
+	/* Synced only if every database of this version is */
+	states = pgto_collect_states();
+	foreach(lc, states)
+	{
+		PgtoDbState *state = (PgtoDbState *) lfirst(lc);
+
+		if (pg_atomic_read_u32(&state->need_syncing) != 0)
+		{
+			is_synced = false;
+			break;
+		}
+	}
+	list_free(states);
 
 	/* Build tuple descriptor */
 	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
@@ -1040,13 +1565,15 @@ pg_track_optimizer_status(PG_FUNCTION_ARGS)
 	values[2] = Int64GetDatum((int64) mem_used);
 
 	/*
-	 * The DSA total is what the extension really occupies: the charged payload
-	 * plus the allocator's own overhead.  Reported next to mem_used because
-	 * hash_mem bounds the charge, not the footprint - see entry_memory_cost()
-	 * - and a budget below the 1MB initial DSA segment bounds nothing at all.
+	 * The DSA total is what this layout version really occupies: the charged
+	 * payload plus the allocator's own overhead, plus the directory and the
+	 * per-database states.  Reported next to mem_used because hash_mem bounds
+	 * the charge, not the footprint - see entry_memory_cost() - and a budget
+	 * below the 1MB initial DSA segment bounds nothing at all.
 	 */
-	values[3] = Int64GetDatum((int64) dsa_get_total_size(htab_dsa));
+	values[3] = Int64GetDatum((int64) dsa_get_total_size(area));
 	values[4] = BoolGetDatum(is_synced);
+	values[5] = Int32GetDatum((int32) PGTO_DATA_VERSION);
 
 	tuple = heap_form_tuple(tupdesc, values, nulls);
 
@@ -1054,7 +1581,7 @@ pg_track_optimizer_status(PG_FUNCTION_ARGS)
 }
 
 /*
- * Return all tracked query statistics for the current database.
+ * Return all tracked query statistics of every database.
  *
  * This exposes query texts of all users and databases, so EXECUTE is revoked
  * from PUBLIC in the install script; the DBA delegates access with GRANT.
@@ -1067,8 +1594,8 @@ pg_track_optimizer(PG_FUNCTION_ARGS)
 	ReturnSetInfo			   *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 	Datum						values[DATATBL_NCOLS];
 	bool						nulls[DATATBL_NCOLS];
-	dshash_seq_status			stat;
-	DSMOptimizerTrackerEntry   *entry;
+	List					   *states;
+	ListCell				   *lc;
 
 	track_attach_shmem();
 
@@ -1088,105 +1615,102 @@ pg_track_optimizer(PG_FUNCTION_ARGS)
 						DATATBL_NCOLS),
 				 errhint("Recreate the extension with DROP EXTENSION and CREATE EXTENSION.")));
 
-	dshash_seq_init(&stat, htab, false);
-	while ((entry = dshash_seq_next(&stat)) != NULL)
+	states = pgto_collect_states();
+	foreach(lc, states)
 	{
-		int		i = 0;
-		char   *str;
+		PgtoStore					store;
+		dshash_seq_status			stat;
+		DSMOptimizerTrackerEntry   *entry;
 
-		CHECK_FOR_INTERRUPTS();
+		pgto_store_for_state((PgtoDbState *) lfirst(lc), &store);
 
-		/* Skip entries whose initialization did not complete */
-		if (!DsaPointerIsValid(entry->query_ptr))
-			continue;
+		dshash_seq_init(&stat, store.htab, false);
+		while ((entry = dshash_seq_next(&stat)) != NULL)
+		{
+			int		i = 0;
+			char   *str;
 
-		Assert(entry->key.queryId != UINT64CONST(0) &&
-			   OidIsValid(entry->key.dbOid));
+			CHECK_FOR_INTERRUPTS();
 
-		memset(nulls, 0, DATATBL_NCOLS);
-		values[i++] = ObjectIdGetDatum(entry->key.dbOid);
-		values[i++] = Int64GetDatum(entry->key.queryId);
+			/* Skip entries whose initialization did not complete */
+			if (!DsaPointerIsValid(entry->query_ptr))
+				continue;
 
-		/* Query string (validity established by the skip above) */
-		str = (char *) dsa_get_address(htab_dsa, entry->query_ptr);
-		values[i++] = CStringGetTextDatum(str);
+			Assert(entry->key.queryId != UINT64CONST(0) &&
+				   entry->key.dbOid == store.dbOid);
 
-		/* Fill-in cumulative statistics fields */
-		values[i++] = RStatsPGetDatum(&entry->avg_error);
-		values[i++] = RStatsPGetDatum(&entry->rms_error);
-		values[i++] = RStatsPGetDatum(&entry->twa_error);
-		values[i++] = RStatsPGetDatum(&entry->wca_error);
-		values[i++] = RStatsPGetDatum(&entry->blks_accessed);
-		values[i++] = RStatsPGetDatum(&entry->temp_blks);
-		values[i++] = RStatsPGetDatum(&entry->exec_time);
-		values[i++] = RStatsPGetDatum(&entry->f_join_filter);
-		values[i++] = RStatsPGetDatum(&entry->f_scan_filter);
-		values[i++] = RStatsPGetDatum(&entry->f_worst_splan);
-		values[i++] = RStatsPGetDatum(&entry->f_reread);
-		values[i++] = RStatsPGetDatum(&entry->f_rescan);
-		values[i++] = RStatsPGetDatum(&entry->njoins);
+			memset(nulls, 0, DATATBL_NCOLS);
+			values[i++] = ObjectIdGetDatum(entry->key.dbOid);
+			values[i++] = Int64GetDatum(entry->key.queryId);
 
-		values[i++] = Int32GetDatum(entry->evaluated_nodes);
-		values[i++] = Int32GetDatum(entry->plan_nodes);
-		values[i++] = Int64GetDatum(entry->nexecs);
+			/* Query string (validity established by the skip above) */
+			str = (char *) dsa_get_address(area, entry->query_ptr);
+			values[i++] = CStringGetTextDatum(str);
 
-		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
-		Assert(i == DATATBL_NCOLS);
+			/* Fill-in cumulative statistics fields */
+			values[i++] = RStatsPGetDatum(&entry->avg_error);
+			values[i++] = RStatsPGetDatum(&entry->rms_error);
+			values[i++] = RStatsPGetDatum(&entry->twa_error);
+			values[i++] = RStatsPGetDatum(&entry->wca_error);
+			values[i++] = RStatsPGetDatum(&entry->blks_accessed);
+			values[i++] = RStatsPGetDatum(&entry->temp_blks);
+			values[i++] = RStatsPGetDatum(&entry->exec_time);
+			values[i++] = RStatsPGetDatum(&entry->f_join_filter);
+			values[i++] = RStatsPGetDatum(&entry->f_scan_filter);
+			values[i++] = RStatsPGetDatum(&entry->f_worst_splan);
+			values[i++] = RStatsPGetDatum(&entry->f_reread);
+			values[i++] = RStatsPGetDatum(&entry->f_rescan);
+			values[i++] = RStatsPGetDatum(&entry->njoins);
+
+			values[i++] = Int32GetDatum(entry->evaluated_nodes);
+			values[i++] = Int32GetDatum(entry->plan_nodes);
+			values[i++] = Int64GetDatum(entry->nexecs);
+
+			tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+			Assert(i == DATATBL_NCOLS);
+		}
+		dshash_seq_term(&stat);
+
+		pgto_store_close(&store);
 	}
-	dshash_seq_term(&stat);
+	list_free(states);
 
 	return (Datum) 0;
 }
 
 /*
- * Remove every hash table entry belonging to dbOid, releasing the DSA memory
- * charged for each one's query text, and return how many were removed.
+ * Reset the state of this extension to default for the calling database:
+ * remove every entry of its hash table, releasing the DSA memory charged for
+ * each one's query text, and return how many were removed.
  *
- * Scoped to a single database, on purpose: the hash table is shared
- * cluster-wide (a single dbOid,queryId keyspace across every database), but
- * everything else a caller can see or delegate is scoped to
- * current_database() - the pg_track_optimizer view filters on it, and the
- * install script's GRANT model (see sql/privileges.sql) assumes a role
- * given EXECUTE on pg_track_optimizer_reset() in one database cannot touch
- * another database's data. An unqualified sweep over the whole table would
- * silently discard tracked statistics belonging to every other database in
- * the cluster, including ones the caller has no access to. This does not
- * apply to pg_track_optimizer_status(): its entries/mem_used/dsa_size
- * figures are deliberately cluster-wide, because hash_mem is one
- * cluster-wide memory budget shared by every database - do not "fix" that
- * to match.
+ * Scoped to a single database, on purpose: everything a caller can see or
+ * delegate is scoped to current_database() - the pg_track_optimizer view
+ * filters on it, and the install script's GRANT model (see
+ * sql/privileges.sql) assumes a role given EXECUTE on
+ * pg_track_optimizer_reset() in one database cannot touch another database's
+ * data. This does not apply to pg_track_optimizer_status(): its
+ * entries/mem_used/dsa_size figures are deliberately cluster-wide, because
+ * hash_mem is one cluster-wide memory budget shared by every database - do
+ * not "fix" that to match.
  *
- * Two callers: reset_htab() (dbOid == MyDatabaseId, driven by a user
- * calling pg_track_optimizer_reset()) and track_ProcessUtility() (dbOid ==
- * a database that DROP DATABASE just removed, so its entries can never be
- * reached through current_database() again and would otherwise linger
- * forever - or worse, resurface as if they belonged to some future database
- * that happens to reuse the same OID).
+ * Entries are deleted one by one; the table itself is never destroyed, so no
+ * other backend can be left holding a pointer to a destroyed table.
  */
 static uint32
-purge_by_dbid(Oid dbOid)
+reset_htab(void)
 {
 	dshash_seq_status			stat;
 	DSMOptimizerTrackerEntry   *entry;
 	uint32						counter = 0;
 
-	Assert(OidIsValid(dbOid));
-
 	track_attach_shmem();
+	if (mystore.htab == NULL)
+		return 0;
 
-	/*
-	 * Destroying shared hash table is a bit dangerous procedure. Without full
-	 * understanding of the dshash_destroy() technique, delete elements more
-	 * simply, one by one.
-	 */
-	dshash_seq_init(&stat, htab, true);
+	dshash_seq_init(&stat, mystore.htab, true);
 	while ((entry = dshash_seq_next(&stat)) != NULL)
 	{
 		CHECK_FOR_INTERRUPTS();
-
-		/* Leave every other database's entries untouched. */
-		if (entry->key.dbOid != dbOid)
-			continue;
 
 		/*
 		 * An entry whose initialization did not complete owns no query text
@@ -1194,7 +1718,7 @@ purge_by_dbid(Oid dbOid)
 		 */
 		if (DsaPointerIsValid(entry->query_ptr))
 		{
-			const char *str = dsa_get_address(htab_dsa, entry->query_ptr);
+			const char *str = dsa_get_address(area, entry->query_ptr);
 
 			/* Release exactly what store_data() charged for this entry */
 			uint64		cost = entry_memory_cost(strlen(str));
@@ -1202,7 +1726,7 @@ purge_by_dbid(Oid dbOid)
 			Assert(entry->key.queryId != UINT64CONST(0));
 
 			/* At first, free memory, allocated for the query text */
-			dsa_free(htab_dsa, entry->query_ptr);
+			dsa_free(area, entry->query_ptr);
 			entry_release(cost);
 
 			/*
@@ -1220,39 +1744,18 @@ purge_by_dbid(Oid dbOid)
 		return 0;
 
 	/*
-	 * Flush final state of the HTAB to the disk. There are some records might
-	 * be added simultaneously. Lock is needed to prevent parallel file
-	 * operations.
+	 * Flush final state of the table to the disk. There are some records
+	 * might be added simultaneously; the only flaw is that later we do an
+	 * extra flush of the same table. I think it is good trade-off with code
+	 * complexity.
 	 */
-	LWLockAcquire(&shared->lock, LW_EXCLUSIVE);
-
-	/*
-	 * Commands, attaching file must take exclusive lock beforehand and can't
-	 * concur here. HTAB writer must change disk_synced after the actual write.
-	 * So, the only flaw is that later we do an extra flush of the same table.
-	 * I think it is good trade-off with code complexity.
-	 */
-	pg_atomic_write_u32(&shared->need_syncing, 0);
-	(void) _flush_hash_table();
-
-	LWLockRelease(&shared->lock);
+	(void) pgto_store_flush(&mystore, false, NULL);
 
 	/*
 	 * Let user know how much records we actually removed (hash table might be
 	 * filled in parallel)
 	 */
 	return counter;
-}
-
-/*
- * Reset the state of this extension to default for the calling database.
- * Thin wrapper kept as the named entry point for to_reset(); see
- * purge_by_dbid() for why this is scoped rather than cluster-wide.
- */
-static uint32
-reset_htab(void)
-{
-	return purge_by_dbid(MyDatabaseId);
 }
 
 /*
@@ -1267,8 +1770,8 @@ to_reset(PG_FUNCTION_ARGS)
 
 /*
  * track_ProcessUtility
- *		Notice a successful DROP DATABASE and purge this extension's tracked
- *		entries for it.
+ *		Notice a successful DROP DATABASE and forget this extension's data
+ *		for it (see pgto_store_drop()).
  *
  *		PostgreSQL's core cumulative-stats subsystem cleans up after DROP
  *		DATABASE via a hardcoded call to pgstat_drop_database() inside
@@ -1283,7 +1786,7 @@ to_reset(PG_FUNCTION_ARGS)
  *		lookup for it - is gone. There is a narrow race between this lookup
  *		and dropdb()'s own internal one (e.g. a concurrent rename of the
  *		same OID to a different name), but the consequence of losing it is
- *		only a missed or misdirected best-effort purge, never a correctness
+ *		only a missed or misdirected best-effort cleanup, never a correctness
  *		or safety issue - the same stale-entry exposure this hook exists to
  *		shrink, not a new one.
  */
@@ -1303,9 +1806,9 @@ track_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 
 		/*
 		 * missing_ok: if the name doesn't resolve, the call below either
-		 * raises an error (missing_ok = false, so we never reach the purge)
+		 * raises an error (missing_ok = false, so we never reach the cleanup)
 		 * or silently no-ops (missing_ok = true, in which case InvalidOid
-		 * correctly means "nothing to purge").
+		 * correctly means "nothing to forget").
 		 */
 		dropped_dboid = get_database_oid(stmt->dbname, true);
 	}
@@ -1320,11 +1823,11 @@ track_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 	/*
 	 * Reaching this point means the call above returned instead of throwing,
 	 * i.e. the drop actually succeeded - ereport(ERROR) inside it would have
-	 * unwound past this function entirely, so purge_by_dbid() below never
+	 * unwound past this function entirely, so pgto_store_drop() below never
 	 * runs for a failed or rolled-back drop.
 	 */
 	if (OidIsValid(dropped_dboid))
-		purge_by_dbid(dropped_dboid);
+		pgto_store_drop(dropped_dboid);
 }
 
 /* -----------------------------------------------------------------------------
@@ -1336,11 +1839,8 @@ track_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 PG_FUNCTION_INFO_V1(to_flush);
 
 static const uint32 DATA_FILE_HEADER	= 12354678;
-static const uint32 DATA_FORMAT_VERSION = 20261224; /* entry holds f_rescan */
+static const uint32 DATA_FORMAT_VERSION = PGTO_DATA_VERSION;
 static const char *DATA_PG_VERSION_STR = PG_VERSION_STR;
-
-#define EXTENSION_NAME "pg_track_optimizer"
-static const char *filename = PG_STAT_TMP_DIR "/" EXTENSION_NAME ".stat";
 
 /*
  * IMPLEMENTATION NOTES:
@@ -1353,6 +1853,10 @@ static const char *filename = PG_STAT_TMP_DIR "/" EXTENSION_NAME ".stat";
  *
  * NOTE: query execution statistics inherently platform-dependent. So, skip
  * reading the data file if PG_VERSION_STR has been changed.
+ *
+ * Every database has its own file, named by pgto_file_path() after the
+ * database OID and PGTO_DATA_VERSION.  The version is still written inside
+ * the file and checked on load, as a cheap second line of defence.
  */
 
 /*
@@ -1361,14 +1865,17 @@ static const char *filename = PG_STAT_TMP_DIR "/" EXTENSION_NAME ".stat";
  * will be eventually stored. We write an EOF marker entry (with queryId=0
  * and dbOid=InvalidOid) after all records, followed by the actual count.
  * Returns the number of records written.
+ *
+ * The caller holds the store's flush lock.
  */
 static uint32
-_flush_hash_table(void)
+_flush_hash_table(PgtoStore *store)
 {
 	dshash_seq_status			stat;
 	DSMOptimizerTrackerEntry   *entry;
 	DSMOptimizerTrackerEntry	eof_entry;
-	const char				   *tmpfile = PG_STAT_TMP_DIR "/" EXTENSION_NAME".tmp";
+	char						tmpfile[MAXPGPATH];
+	char						filename[MAXPGPATH];
 	File						file = -1;
 	ssize_t						written;
 	uint32						counter = 0;
@@ -1376,6 +1883,11 @@ _flush_hash_table(void)
 	off_t						filepos = 0;
 	pg_crc32c					crc;
 	int							save_errno;
+
+	Assert(LWLockHeldByMeInMode(&store->state->lock, LW_EXCLUSIVE));
+
+	pgto_file_path(store->dbOid, true, tmpfile);
+	pgto_file_path(store->dbOid, false, filename);
 
 	file = PathNameOpenFile(tmpfile, O_CREAT | O_WRONLY | O_TRUNC | PG_BINARY);
 	if (file < 0)
@@ -1416,7 +1928,7 @@ _flush_hash_table(void)
 	COMP_CRC32C(crc, DATA_PG_VERSION_STR, verstr_len);
 	filepos += written;
 
-	dshash_seq_init(&stat, htab, false);
+	dshash_seq_init(&stat, store->htab, false);
 	while ((entry = dshash_seq_next(&stat)) != NULL)
 	{
 		char   *str;
@@ -1429,9 +1941,9 @@ _flush_hash_table(void)
 			continue;
 
 		Assert(entry->key.queryId != UINT64CONST(0) &&
-			   OidIsValid(entry->key.dbOid));
+			   entry->key.dbOid == store->dbOid);
 
-		str = (char *) dsa_get_address(htab_dsa, entry->query_ptr);
+		str = (char *) dsa_get_address(area, entry->query_ptr);
 		len = strlen(str);
 
 		/*
@@ -1500,6 +2012,7 @@ _flush_hash_table(void)
 	 */
 	if (FileSync(file, WAIT_EVENT_DATA_FILE_SYNC) != 0)
 		goto error;
+	FileClose(file);
 
 	(void) durable_rename(tmpfile, filename, LOG);
 	elog(LOG, "[%s] %u records stored in file \"%s\"",
@@ -1527,50 +2040,30 @@ error:
 	return -1;
 }
 
-static void
-recreate_htab(TODSMRegistry *state)
-{
-	if (htab)
-		dshash_destroy(htab);
-	if (htab_dsa)
-	{
-		dsa_unpin(htab_dsa);
-		dsa_detach(htab_dsa);
-	}
-
-	htab_dsa = dsa_create(state->tranche_id);
-	dsa_pin(htab_dsa);
-	htab = dshash_create(htab_dsa, &dsh_params, 0);
-	state->dsah = dsa_get_handle(htab_dsa);
-	state->dshh = dshash_get_hash_table_handle(htab);
-	pg_atomic_init_u32(&state->htab_counter, 0);
-	pg_atomic_init_u64(&state->htab_mem, 0);
-	pg_atomic_init_u32(&state->need_syncing, 0);
-}
-
 /*
- * Read data file record by record and add each record into the new table.
- * Provide reference to the shared area because the local pointer is still not
- * initialized.
- * NOTE: Must be executed in a safe state where no concurrency is present. Right
- * now it is executed under the internal DSM lock. Identify it by checking that
- * the 'shared' variable is NULL.
+ * Read a database's data file record by record and add each record into the
+ * database's new hash table.
+ * NOTE: Must be executed in a safe state where no concurrency is present:
+ * pgto_store_open() calls it before the table is published, holding the
+ * directory partition lock of the database.
  * TODO: we may add 'reload' option if user wants to fix a problem.
  *
  * Records are read until an EOF marker entry is encountered (queryId=0 and
  * dbOid=InvalidOid). After the EOF marker, a stored record count is read
  * for verification.
  *
- * IMPORTANT: this runs inside the DSM initialization callback, i.e. during
- * the ExecutorStart hook of whatever user query happens to touch the
- * extension first after a restart.  The statistics file is an optional
- * cache: no defect in it - corruption, truncation, version mismatch - may
- * ever abort that innocent query.  Every failure path below reports the
- * reason at WARNING, throws away whatever fraction was loaded and continues
- * with an empty hash table.
+ * The whole file is charged against the shared budget in one step at the
+ * end, and refused if it does not fit into what is left of the budget.
+ *
+ * IMPORTANT: this runs during the ExecutorStart hook (or a function call) of
+ * whatever user query happens to touch the database first after a restart.
+ * The statistics file is an optional cache: no defect in it - corruption,
+ * truncation, version mismatch - may ever abort that innocent query.  Every
+ * failure path below reports the reason at WARNING, throws away whatever
+ * fraction was loaded and continues with an empty hash table.
  */
 static uint32
-_load_hash_table(TODSMRegistry *state)
+_load_hash_table(PgtoStore *store)
 {
 	File						file;
 	ssize_t						nbytes;
@@ -1586,25 +2079,10 @@ _load_hash_table(TODSMRegistry *state)
 	off_t						filepos = 0;
 	pg_crc32c					crc;
 	pg_crc32c					stored_crc;
+	char						filename[MAXPGPATH];
+	dshash_table			   *htab = store->htab;
 
-	if (shared != NULL)
-	{
-		elog(WARNING,
-			 "[%s] unexpected state of shared memory; data not loaded",
-			 EXTENSION_NAME);
-		return -1;
-	}
-
-	/* Must load data into an empty hash table */
-	if (pg_atomic_read_u32(&state->htab_counter) != 0)
-	{
-		ereport(WARNING,
-				(errcode(ERRCODE_DATA_CORRUPTED),
-				 errmsg("[%s] hash table is unexpectedly not empty; data not loaded",
-						EXTENSION_NAME),
-				 errhint("Reset the statistics to clean up the hash table.")));
-		return -1;
-	}
+	pgto_file_path(store->dbOid, false, filename);
 
 	file = PathNameOpenFile(filename, O_RDONLY | PG_BINARY);
 	if (file < 0)
@@ -1701,9 +2179,9 @@ _load_hash_table(TODSMRegistry *state)
 			!OidIsValid(disk_entry.key.dbOid))
 			break;
 
-		/* Validate entry has valid key */
+		/* Validate entry has valid key, belonging to this database */
 		if (disk_entry.key.queryId == UINT64CONST(0) ||
-			!OidIsValid(disk_entry.key.dbOid))
+			disk_entry.key.dbOid != store->dbOid)
 			goto data_corrupted_error;
 
 		/* Load query string */
@@ -1719,7 +2197,7 @@ _load_hash_table(TODSMRegistry *state)
 
 		/* Charge the record against the budget before making room for it */
 		cost = entry_memory_cost(len);
-		if (mem + cost > memory_limit())
+		if (pg_atomic_read_u64(&budget->mem) + mem + cost > memory_limit())
 		{
 			ereport(WARNING,
 				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
@@ -1727,7 +2205,7 @@ _load_hash_table(TODSMRegistry *state)
 				 EXTENSION_NAME, filename, "pg_track_optimizer.hash_mem",
 				 memory_limit()),
 				 errdetail("Loading stopped at record %u, which needs "UINT64_FORMAT" bytes on top of the "UINT64_FORMAT" already charged; skip data file load for safety.",
-				 counter, cost, mem),
+				 counter, cost, pg_atomic_read_u64(&budget->mem) + mem),
 				 errhint("raise the limit, remove the file manually or reset statistics in advance")));
 			goto soft_failed_end;
 		}
@@ -1737,7 +2215,7 @@ _load_hash_table(TODSMRegistry *state)
 		 * optional cache should degrade to an empty table, not abort the
 		 * user query we are riding on.
 		 */
-		disk_entry.query_ptr = dsa_allocate_extended(htab_dsa, len + 1,
+		disk_entry.query_ptr = dsa_allocate_extended(area, len + 1,
 													 DSA_ALLOC_NO_OOM | DSA_ALLOC_ZERO);
 		if (!DsaPointerIsValid(disk_entry.query_ptr))
 		{
@@ -1748,10 +2226,14 @@ _load_hash_table(TODSMRegistry *state)
 				 errdetail("skip data file load for safety")));
 			goto soft_failed_end;
 		}
-		str = (char *) dsa_get_address(htab_dsa, disk_entry.query_ptr);
+		str = (char *) dsa_get_address(area, disk_entry.query_ptr);
 		nbytes = FileRead(file, str, len, filepos, WAIT_EVENT_DATA_FILE_READ);
 		if (nbytes != len)
+		{
+			/* Not in the table yet, so clearing the table would not free it */
+			dsa_free(area, disk_entry.query_ptr);
 			goto read_error;
+		}
 		COMP_CRC32C(crc, str, len);
 		filepos += nbytes;
 		mem += cost;
@@ -1759,8 +2241,9 @@ _load_hash_table(TODSMRegistry *state)
 		entry = dshash_find_or_insert(htab, &disk_entry.key, &found);
 		if (found)
 		{
-			/* Release the lock before recreate_htab() destroys the table */
+			/* Release the lock before the table is cleared */
 			dshash_release_lock(htab, entry);
+			dsa_free(area, disk_entry.query_ptr);
 			ereport(WARNING,
 				(errcode(ERRCODE_DATA_CORRUPTED),
 				 errmsg("[%s] file \"%s\" has duplicate record with dbOid %u and queryId "UINT64_FORMAT,
@@ -1852,8 +2335,10 @@ _load_hash_table(TODSMRegistry *state)
 	}
 
 	FileClose(file);
-	pg_atomic_write_u32(&state->htab_counter, counter);
-	pg_atomic_write_u64(&state->htab_mem, mem);
+
+	/* Charge the whole file at once: see entry_charge() for the pairing */
+	pg_atomic_fetch_add_u32(&root->htab_counter, counter);
+	pg_atomic_fetch_add_u64(&budget->mem, mem);
 	elog(LOG, "[%s] %u records loaded from file \"%s\"",
 		 EXTENSION_NAME, counter, filename);
 	return counter;
@@ -1862,7 +2347,7 @@ _load_hash_table(TODSMRegistry *state)
  * Failure exits.  Everything lands at WARNING: an unusable statistics file
  * must degrade to an empty hash table, never abort the user query whose
  * ExecutorStart we are running in.  Paths that may have inserted entries
- * already go through soft_failed_end to rebuild the table from scratch.
+ * already go through soft_failed_end to empty the table again.
  */
 read_error:
 	ereport(WARNING,
@@ -1912,7 +2397,7 @@ crc_read_error:
 			 errhint("Remove the file manually or reset statistics in advance")));
 	/* FALLTHROUGH */
 soft_failed_end:
-	recreate_htab(state);
+	pgto_table_clear_unpublished(htab);
 end:
 	if (file >= 0)
 		FileClose(file);
@@ -1921,47 +2406,75 @@ end:
 }
 
 /*
- * Backstop wrapper around _load_hash_table().
+ * Flush one database's table to its file under the database's flush lock.
  *
- * All anticipated failure modes are handled softly inside _load_hash_table()
- * itself (WARNING + empty table), so ordinarily nothing is thrown here.  If
- * something genuinely unexpected escapes anyway, make sure the half-loaded
- * hash table is rebuilt before the error propagates, so that later attaches
- * find a consistent (empty) state.
+ * With 'conditional', give up instead of waiting if the lock is busy, and
+ * report that through 'skipped'.  A database dropped meanwhile is never
+ * written: see pgto_store_drop().
+ *
+ * Returns the number of records written.
  */
 static uint32
-_load_hash_table_safe(TODSMRegistry *state)
+pgto_store_flush(PgtoStore *store, bool conditional, bool *skipped)
 {
-	volatile uint32 nrecs = -1;
-	PG_TRY();
-	{
-		nrecs = _load_hash_table(state);
-	}
-	PG_CATCH();
-	{
-		recreate_htab(state);
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
+	uint32		counter = 0;
 
-	return nrecs;
+	if (skipped)
+		*skipped = false;
+
+	if (conditional)
+	{
+		if (!LWLockConditionalAcquire(&store->state->lock, LW_EXCLUSIVE))
+		{
+			if (skipped)
+				*skipped = true;
+			return 0;
+		}
+	}
+	else
+		LWLockAcquire(&store->state->lock, LW_EXCLUSIVE);
+
+	if (!store->state->dropped)
+	{
+		/*
+		 * Clear the flag before the write: an update racing with the scan
+		 * sets it again and is picked up by a later flush.  A failed write is
+		 * not retried - a voluntary trade-off.
+		 */
+		pg_atomic_write_u32(&store->state->need_syncing, 0);
+		counter = _flush_hash_table(store);
+	}
+
+	LWLockRelease(&store->state->lock);
+
+	return counter;
 }
 
 /*
+ * Write the statistics of every database of this layout version to disk.
+ *
  * No hardcoded superuser check here: EXECUTE is revoked from PUBLIC in the
  * install script, and the DBA may delegate the privilege with GRANT.
  */
 Datum
 to_flush(PG_FUNCTION_ARGS)
 {
-	uint32 counter;
+	uint32		counter = 0;
+	List	   *states;
+	ListCell   *lc;
 
 	track_attach_shmem();
 
-	LWLockAcquire(&shared->lock, LW_EXCLUSIVE);
-	pg_atomic_write_u32(&shared->need_syncing, 0);
-	counter = _flush_hash_table();
-	LWLockRelease(&shared->lock);
+	states = pgto_collect_states();
+	foreach(lc, states)
+	{
+		PgtoStore	store;
+
+		pgto_store_for_state((PgtoDbState *) lfirst(lc), &store);
+		counter += pgto_store_flush(&store, false, NULL);
+		pgto_store_close(&store);
+	}
+	list_free(states);
 
 	PG_RETURN_UINT32(counter);
 }
@@ -1970,7 +2483,7 @@ static void
 pto_before_shmem_exit(int code, Datum arg)
 {
 	MemoryContext	oldcontext = CurrentMemoryContext;
-	volatile bool	success = false;
+	bool			skipped = false;
 
 	/*
 	 * Flush only on the clean exit of a regular backend.  Parallel workers
@@ -1978,56 +2491,50 @@ pto_before_shmem_exit(int code, Datum arg)
 	 * worker exit would be pure overhead - their leader's exit covers it.
 	 */
 	if (!IsUnderPostmaster || IsParallelWorker() || code != 0 ||
-		htab == NULL || !auto_flush)
+		mystore.htab == NULL || !auto_flush)
 		return;
 
-	/* On the backend shutdown flush the data only if something new arrived */
-	if (pg_atomic_read_u32(&shared->need_syncing) == 0)
+	/*
+	 * On the backend shutdown flush only the backend's own database, and only
+	 * if something new arrived.
+	 */
+	if (pg_atomic_read_u32(&mystore.state->need_syncing) == 0)
 		return;
 
 	elog(DEBUG1, "[%s] saving hash table to the disk", EXTENSION_NAME);
 
 	/*
-	 * If another backend is flushing right now, skip our flush instead of
-	 * queueing for the lock.  Under connection churn, exiting backends
-	 * otherwise convoy behind this exclusive lock while each rewrites the
-	 * whole file with an fsync; the half-exited backends keep their PGPROC
+	 * If another backend is flushing this database right now, skip our flush
+	 * instead of queueing for the lock.  Under connection churn, exiting
+	 * backends otherwise convoy behind this exclusive lock while each rewrites
+	 * the whole file with an fsync; the half-exited backends keep their PGPROC
 	 * slots, pile up, and new connections start failing with "sorry, too
 	 * many clients already".  Leaving need_syncing set delegates the write
 	 * to the next exiting backend (or an explicit flush): whatever the
 	 * current lock holder's table scan has already passed will be picked up
-	 * by that later flush.
+	 * by that later flush.  The lock is per database, so flushes of other
+	 * databases never make us skip.
+	 *
+	 * On backend shutdown be more careful and ignore errors.
 	 */
-	if (!LWLockConditionalAcquire(&shared->lock, LW_EXCLUSIVE))
+	PG_TRY();
 	{
-		elog(DEBUG1, "[%s] skipping on-exit flush: another flush is in progress",
+		(void) pgto_store_flush(&mystore, true, &skipped);
+	}
+	PG_CATCH();
+	{
+		/* Just ignore the error, but do not leave the flush lock behind */
+		MemoryContextSwitchTo(oldcontext);
+		FlushErrorState();
+		if (LWLockHeldByMe(&mystore.state->lock))
+			LWLockRelease(&mystore.state->lock);
+		elog(LOG, "[%s] On-shutdown statistic flush has been unsuccessful",
 			 EXTENSION_NAME);
 		return;
 	}
-
-	/* On backend shutdown be more careful and ignore errors */
-	PG_TRY();
-	{
-		/*
-		 * Write need_syncing in advance. That means - no second attempt after
-		 * failed write will be done. Is it voluntary trade-off.
-		 */
-		pg_atomic_write_u32(&shared->need_syncing, 0);
-		_flush_hash_table();
-		success = true;
-	}
-	PG_FINALLY();
-	{
-		LWLockRelease(&shared->lock);
-
-		if (!success)
-		{
-			/* Just ignore the error */
-			MemoryContextSwitchTo(oldcontext);
-			FlushErrorState();
-			elog(LOG, "[%s] On-shutdown statistic flush has been unsuccessful",
-				 EXTENSION_NAME);
-		}
-	}
 	PG_END_TRY();
+
+	if (skipped)
+		elog(DEBUG1, "[%s] skipping on-exit flush: another flush is in progress",
+			 EXTENSION_NAME);
 }

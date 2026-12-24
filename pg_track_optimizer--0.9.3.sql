@@ -342,20 +342,25 @@ LANGUAGE C STRICT VOLATILE;
  * pg_track_optimizer_status - Return current extension status.
  *
  * Returns:
- *   mode       - current tracking mode ('disabled', 'normal', or 'forced')
- *   entries    - number of queries currently tracked
- *   mem_used   - bytes of the pg_track_optimizer.hash_mem budget charged to
- *                those entries, query texts included
- *   dsa_size   - shared memory the extension really occupies, i.e. mem_used
- *                plus the allocator's own overhead
- *   is_synced  - whether the hash table is synced with disk
+ *   mode           - current tracking mode ('disabled', 'normal', or 'forced')
+ *   entries        - number of queries currently tracked, all databases
+ *   mem_used       - bytes of the pg_track_optimizer.hash_mem budget charged,
+ *                    query texts included.  The budget is one for every
+ *                    database and every library version running at once;
+ *                    entries of dropped databases stay charged until restart
+ *   dsa_size       - shared memory the extension really occupies, i.e. the
+ *                    charge plus the allocator's own overhead
+ *   is_synced      - whether the statistics of every database are on disk
+ *   format_version - version of the data layout (shared memory and files)
+ *                    the library of this backend uses
  */
 CREATE FUNCTION pg_track_optimizer_status(
-	OUT mode       text,
-	OUT entries    bigint,
-	OUT mem_used   bigint,
-	OUT dsa_size   bigint,
-	OUT is_synced  boolean
+	OUT mode           text,
+	OUT entries        bigint,
+	OUT mem_used       bigint,
+	OUT dsa_size       bigint,
+	OUT is_synced      boolean,
+	OUT format_version integer
 )
 RETURNS record
 AS 'MODULE_PATHNAME', 'pg_track_optimizer_status'
