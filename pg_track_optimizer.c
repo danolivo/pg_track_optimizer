@@ -318,13 +318,6 @@ static PgtoStore mystore = {InvalidOid, NULL, NULL};
 
 static bool exit_callback_registered = false;
 
-/*
- * Set by this backend when it created the budget segment, i.e. it is the
- * first backend of any layout version touching the extension since the
- * postmaster started.  See pgto_remove_stale_files().
- */
-static bool budget_created_here = false;
-
 static ExecutorStart_hook_type prev_ExecutorStart = NULL;
 static ExecutorEnd_hook_type prev_ExecutorEnd = NULL;
 static ProcessUtility_hook_type prev_ProcessUtility = NULL;
@@ -468,12 +461,12 @@ pgto_file_path(Oid dbOid, bool tmp, char *path)
  * including the single pg_track_optimizer.stat of the versions that kept every
  * database in one file.
  *
- * Called while the root of this version is being created, if this backend
- * has also created the budget segment, i.e. right after a start: there is
- * only one binary, so after a restart nothing but the current version can
- * exist and the files of any other one are dead.  Temporary files of the
- * current version are leftovers of an interrupted flush: no backend of this
- * version can be flushing before its root exists, so remove them too.
+ * Called while the budget segment is being created, i.e. right after a start
+ * (see pgto_init_budget()): there is only one binary, so after a restart
+ * nothing but the current version can exist and the files of any other one
+ * are dead.  Temporary files of the current version are leftovers of an
+ * interrupted flush: no backend of any version can be flushing before its
+ * root exists, so remove them too.
  */
 static void
 pgto_remove_stale_files(void)
@@ -524,7 +517,21 @@ pgto_init_budget(void *ptr, void *arg)
 	PgtoBudget *state = (PgtoBudget *) ptr;
 
 	pg_atomic_init_u64(&state->mem, 0);
-	budget_created_here = true;
+
+	/*
+	 * The budget segment is created once per postmaster lifetime, by the
+	 * first backend of any budget-aware layout version touching the
+	 * extension, and every version attaches it before creating its own root.
+	 * So right now, under the DSM registry lock, no root of any such version
+	 * exists yet and nobody can be flushing: the only safe moment to remove
+	 * the files of other versions.  A newer library loaded later without a
+	 * restart finds the budget and leaves the files of the running versions
+	 * alone; they go at the next start.  A library older than the budget
+	 * segment cannot be told apart this way; its files are removed even if
+	 * it is still running - it can only ever lose a snapshot that no newer
+	 * version would read.
+	 */
+	pgto_remove_stale_files();
 }
 
 /*
@@ -562,18 +569,6 @@ pgto_init_root(void *ptr, void *arg)
 	state->dbstate_size = sizeof(PgtoDbState);
 	state->entry_size = sizeof(DSMOptimizerTrackerEntry);
 
-	/*
-	 * Clean up only when this is really the first layout version touching
-	 * the extension since the start.  A root may also be created by a newer
-	 * library loaded without a restart, while backends of another version
-	 * that knows about the budget are still alive and may be flushing their
-	 * own files: those files are left for the next start.  A library older
-	 * than the budget segment cannot be told apart this way; its files are
-	 * removed even if it is still running - it can only ever lose a snapshot
-	 * that no newer version would read.
-	 */
-	if (budget_created_here)
-		pgto_remove_stale_files();
 }
 
 /*
