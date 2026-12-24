@@ -24,8 +24,10 @@
  * 2. twa_error and wca_error are weighted means of the node errors: each is
  * Sum(e_i * w_i) / Sum(w_i) over the assessed nodes, so it lies between the
  * smallest and the largest node error, whatever the plan size.  The weights
- * are exclusive: the node's own time (or cost) without its children.  A
- * metric is -1 if no nodes were assessed or all its weights are zero.
+ * are exclusive: the node's own time (or cost) without its children.  The
+ * time of an InitPlan is taken from the node that evaluated it, not from the
+ * node it is attached to: see charge_initplan_time().  A metric is -1 if no
+ * nodes were assessed or all its weights are zero.
  */
 typedef struct PlanEstimatorContext
 {
@@ -167,7 +169,10 @@ typedef struct PlanEstimatorContext
 	 */
 	Bitmapset  *fixed_params;
 
-	/* InitPlans seen so far, as PendingInitPlan.  See charge_initplans(). */
+	/*
+	 * InitPlans seen so far, as PendingInitPlan.  See charge_initplans() and
+	 * charge_initplan_time().
+	 */
 	List	   *initplans;
 
 } PlanEstimatorContext;
