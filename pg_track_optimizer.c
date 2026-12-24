@@ -440,9 +440,12 @@ effort_instrument_options(void)
 void _PG_init(void);
 
 static uint32 _load_hash_table(PgtoStore *store);
-static uint32 _flush_hash_table(PgtoStore *store);
+/* _flush_hash_table() result when the write failed below ERROR level */
+#define PGTO_FLUSH_FAILED	PG_UINT32_MAX
+
+static uint32 _flush_hash_table(PgtoStore *store, int elevel);
 static uint32 pgto_store_flush(PgtoStore *store, bool conditional,
-							   bool *skipped);
+							   int elevel, bool *skipped);
 static void pto_before_shmem_exit(int code, Datum arg);
 
 static inline bool
@@ -684,6 +687,9 @@ pgto_table_clear_unpublished(dshash_table *htab)
 static void
 pgto_store_attach(PgtoDbState *state, PgtoStore *store)
 {
+	Assert(OidIsValid(state->dbOid) &&
+		   state->htabh != DSHASH_HANDLE_INVALID);
+
 	store->htab = dshash_attach(area, &dsh_params, state->htabh, NULL);
 	store->dbOid = state->dbOid;
 	store->state = state;
@@ -1129,6 +1135,10 @@ store_data(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 	if (htab == NULL)
 		return false;
 
+	/* The backend's own store is opened once and never changes */
+	Assert(mystore.state != NULL && mystore.dbOid == MyDatabaseId &&
+		   mystore.state->dbOid == MyDatabaseId);
+
 	if (!(ctx->avg_error >= log_min_error || track_mode == TRACK_MODE_FORCED))
 		return false;
 
@@ -1321,7 +1331,13 @@ store_data(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 	 * entry was just created or merely updated.  Tracked accumulations on
 	 * existing entries must reach the disk on exit just like new entries.
 	 */
-	pg_atomic_write_u32(&mystore.state->need_syncing, 1);
+	/*
+	 * Read before writing: in the steady state the flag is already set, and
+	 * an unconditional store from every tracked execution would keep the
+	 * cache line bouncing between all backends of the database.
+	 */
+	if (pg_atomic_read_u32(&mystore.state->need_syncing) == 0)
+		pg_atomic_write_u32(&mystore.state->need_syncing, 1);
 
 	dshash_release_lock(htab, entry);
 
@@ -1794,7 +1810,7 @@ reset_htab(void)
 	 * extra flush of the same table. I think it is good trade-off with code
 	 * complexity.
 	 */
-	(void) pgto_store_flush(&mystore, false, NULL);
+	(void) pgto_store_flush(&mystore, false, ERROR, NULL);
 
 	/*
 	 * Let user know how much records we actually removed (hash table might be
@@ -1911,10 +1927,14 @@ static const char *DATA_PG_VERSION_STR = PG_VERSION_STR;
  * and dbOid=InvalidOid) after all records, followed by the actual count.
  * Returns the number of records written.
  *
+ * Failures are reported at 'elevel'.  Below ERROR - the on-exit flush, where
+ * an ERROR would be promoted to FATAL - the function cleans up and returns
+ * PGTO_FLUSH_FAILED instead, so that the caller can keep the database dirty.
+ *
  * The caller holds the store's flush lock.
  */
 static uint32
-_flush_hash_table(PgtoStore *store)
+_flush_hash_table(PgtoStore *store, int elevel)
 {
 	dshash_seq_status			stat;
 	DSMOptimizerTrackerEntry   *entry;
@@ -1928,6 +1948,7 @@ _flush_hash_table(PgtoStore *store)
 	off_t						filepos = 0;
 	pg_crc32c					crc;
 	int							save_errno;
+	bool						scanning = false;
 
 	Assert(LWLockHeldByMeInMode(&store->state->lock, LW_EXCLUSIVE));
 
@@ -1936,10 +1957,13 @@ _flush_hash_table(PgtoStore *store)
 
 	file = PathNameOpenFile(tmpfile, O_CREAT | O_WRONLY | O_TRUNC | PG_BINARY);
 	if (file < 0)
-		ereport(ERROR,
+	{
+		ereport(elevel,
 			(errcode_for_file_access(),
 			 errmsg("[%s] could not open file \"%s\" for writing: %m",
 			 EXTENSION_NAME, tmpfile)));
+		return PGTO_FLUSH_FAILED;
+	}
 
 	/* Initialize CRC32C checksum computation */
 	INIT_CRC32C(crc);
@@ -1974,6 +1998,7 @@ _flush_hash_table(PgtoStore *store)
 	filepos += written;
 
 	dshash_seq_init(&stat, store->htab, false);
+	scanning = true;
 	while ((entry = dshash_seq_next(&stat)) != NULL)
 	{
 		char   *str;
@@ -2020,6 +2045,7 @@ _flush_hash_table(PgtoStore *store)
 		counter++;
 	}
 	dshash_seq_term(&stat);
+	scanning = false;
 
 	/*
 	 * Write EOF marker entry: an entry with queryId=0 and dbOid=InvalidOid
@@ -2060,11 +2086,12 @@ _flush_hash_table(PgtoStore *store)
 	FileClose(file);
 
 	/*
-	 * A failed rename means nothing reached the file: raise it, so that the
-	 * caller re-arms need_syncing instead of reporting a successful flush.
-	 * The leftover temporary file is truncated by the next flush.
+	 * A failed rename means nothing reached the file: report it as a failed
+	 * flush, so that the caller keeps need_syncing set instead of reporting
+	 * success.  The leftover temporary file is truncated by the next flush.
 	 */
-	(void) durable_rename(tmpfile, filename, ERROR);
+	if (durable_rename(tmpfile, filename, elevel) != 0)
+		return PGTO_FLUSH_FAILED;
 	elog(LOG, "[%s] %u records stored in file \"%s\"",
 		 EXTENSION_NAME, counter, filename);
 	return counter;
@@ -2077,17 +2104,19 @@ _flush_hash_table(PgtoStore *store)
 error:
 	save_errno = errno;
 
+	/* Below ERROR nobody else would release the partition lock */
+	if (scanning)
+		dshash_seq_term(&stat);
 	FileClose(file);
 	unlink(tmpfile);
 
 	errno = save_errno;
-	ereport(ERROR,
+	ereport(elevel,
 			(errcode_for_file_access(),
 			 errmsg("[%s] could not write file \"%s\": %m",
 			 EXTENSION_NAME, tmpfile)));
 
-	/* Keep compiler quiet */
-	return -1;
+	return PGTO_FLUSH_FAILED;
 }
 
 /*
@@ -2477,12 +2506,19 @@ end:
  * report that through 'skipped'.  A database dropped meanwhile is never
  * written: see pgto_store_drop().
  *
+ * Failures are reported at 'elevel'; see _flush_hash_table().  Either way a
+ * failed write leaves the database marked as not synced.
+ *
  * Returns the number of records written.
  */
 static uint32
-pgto_store_flush(PgtoStore *store, bool conditional, bool *skipped)
+pgto_store_flush(PgtoStore *store, bool conditional, int elevel,
+				 bool *skipped)
 {
 	uint32		counter = 0;
+
+	Assert(store->htab != NULL && store->state != NULL &&
+		   store->state->dbOid == store->dbOid);
 
 	if (skipped)
 		*skipped = false;
@@ -2508,7 +2544,7 @@ pgto_store_flush(PgtoStore *store, bool conditional, bool *skipped)
 		pg_atomic_write_u32(&store->state->need_syncing, 0);
 		PG_TRY();
 		{
-			counter = _flush_hash_table(store);
+			counter = _flush_hash_table(store, elevel);
 		}
 		PG_CATCH();
 		{
@@ -2526,6 +2562,13 @@ pgto_store_flush(PgtoStore *store, bool conditional, bool *skipped)
 			PG_RE_THROW();
 		}
 		PG_END_TRY();
+
+		/* A failure reported below ERROR: nothing reached the disk either */
+		if (counter == PGTO_FLUSH_FAILED)
+		{
+			pg_atomic_write_u32(&store->state->need_syncing, 1);
+			counter = 0;
+		}
 	}
 
 	LWLockRelease(&store->state->lock);
@@ -2554,7 +2597,7 @@ to_flush(PG_FUNCTION_ARGS)
 		PgtoStore	store;
 
 		pgto_store_for_state((PgtoDbState *) lfirst(lc), &store);
-		counter += pgto_store_flush(&store, false, NULL);
+		counter += pgto_store_flush(&store, false, ERROR, NULL);
 		pgto_store_close(&store);
 	}
 	list_free(states);
@@ -2597,13 +2640,11 @@ pto_before_shmem_exit(int code, Datum arg)
 	 * by that later flush.  The lock is per database, so flushes of other
 	 * databases never make us skip.
 	 *
-	 * No PG_TRY here: we run inside proc_exit(), where ereport() promotes an
-	 * ERROR to FATAL, so nothing could be caught anyway.  A failed write is
-	 * reported as FATAL and the backend finishes exiting; its locks are
-	 * released by ProcKill().  The need_syncing flag stays cleared then, so
-	 * the unsaved changes wait for the next update or an explicit flush.
+	 * We run inside proc_exit(), where ereport() promotes an ERROR to FATAL,
+	 * so failures are reported at LOG: a failed write then leaves the
+	 * database dirty for the next exiting backend or an explicit flush.
 	 */
-	(void) pgto_store_flush(&mystore, true, &skipped);
+	(void) pgto_store_flush(&mystore, true, LOG, &skipped);
 
 	if (skipped)
 		elog(DEBUG1, "[%s] skipping on-exit flush: another flush is in progress",
