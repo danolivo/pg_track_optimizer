@@ -434,14 +434,14 @@ SELECT * FROM pg_track_optimizer_status;
 | `mode` | text | Current tracking mode: `disabled`, `normal`, or `forced` |
 | `entries` | bigint | Number of queries currently tracked, all databases |
 | `mem_used` | bigint | Bytes of the `hash_mem` budget charged, query texts included. One budget for all databases and all library builds running at once; statistics of dropped databases stay charged until restart |
-| `dsa_size` | bigint | Shared memory the extension really occupies: the charge plus allocator overhead |
+| `dsa_size` | bigint | Shared memory this library build really occupies: its share of the charge plus allocator overhead. Unlike `mem_used`, it does not include other builds running at once after an upgrade without a restart |
 | `is_synced` | boolean | Whether the statistics of every database have been flushed to disk (`true` = synced, `false` = pending changes) |
 | `format_version` | integer | Version of the data layout (shared memory and files) used by the library loaded in this backend |
 
 This is useful for:
 - Verifying the extension is enabled and in the expected mode
 - Monitoring `mem_used` against `hash_mem` to avoid silent drops (once the budget is spent, new queries are silently ignored)
-- Sizing `hash_mem` against the real footprint, by comparing `dsa_size` with `mem_used`
+- Sizing `hash_mem` against the real footprint, by comparing `dsa_size` with `mem_used` (meaningful while a single build of the library is running)
 - Checking if statistics need to be flushed before maintenance or shutdown
 
 ## Interpreting Results

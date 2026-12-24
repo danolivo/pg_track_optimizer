@@ -348,8 +348,10 @@ LANGUAGE C STRICT VOLATILE;
  *                    query texts included.  The budget is one for every
  *                    database and every library version running at once;
  *                    entries of dropped databases stay charged until restart
- *   dsa_size       - shared memory the extension really occupies, i.e. the
- *                    charge plus the allocator's own overhead
+ *   dsa_size       - shared memory the library of this backend really
+ *                    occupies, i.e. its share of the charge plus the
+ *                    allocator's own overhead.  Unlike mem_used, it does not
+ *                    cover other library versions running at once
  *   is_synced      - whether the statistics of every database are on disk
  *   format_version - version of the data layout (shared memory and files)
  *                    the library of this backend uses
