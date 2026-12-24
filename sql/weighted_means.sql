@@ -126,9 +126,10 @@ RESET min_parallel_table_scan_size;
 SELECT twa_cnt = nexecs AS twa_collected,
        twa_min >= 0 AND twa_max <= avg_max * evaluated_nodes + 1e-9
          AS twa_within_errors,
+       wca_cnt = nexecs AND
        wca_min >= 0 AND wca_max <= avg_max * evaluated_nodes + 1e-9
          AS wca_within_errors,
-       sf_min >= 0 AND sf_max >= sf_min AS sf_defined
+       sf_cnt = nexecs AND sf_min >= 0 AND sf_max >= sf_min AS sf_defined
 FROM pg_track_optimizer
 WHERE query LIKE '%w_inner%' AND query NOT LIKE '%pg_track_optimizer%'
 ORDER BY query COLLATE "C";

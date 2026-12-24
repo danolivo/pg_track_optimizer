@@ -524,7 +524,11 @@ charge_initplans(PlanState *pstate, NodeExprRefs *refs,
  * taken as the evaluator of, here or by the Gather case of
  * collect_fixed_params().  A WITH query is the exception: every CTE Scan
  * reading it pulls a part of its tuples, in an order the walk cannot know, so
- * each of them takes what fits in its room, first come first served.
+ * each of them takes what fits in its room, first come first served.  That is
+ * an approximation: the first scan in walk order need not be the one that ran
+ * the WITH query, e.g. a Hash Join builds its inner side first, and the
+ * instrumentation cannot tell, since every CTE Scan counts the tuples it read
+ * from the tuplestore, wherever they came from.
  *
  * Whatever no evaluator takes, e.g. the time of an InitPlan whose evaluator
  * was guessed wrong, is subtracted at the node the InitPlan is attached to:
@@ -553,6 +557,12 @@ charge_initplan_time(PlanState *pstate, NodeExprRefs *refs,
 		pending->time_left -= time;
 		taken += time;
 	}
+
+	/*
+	 * Each step fits in room - taken, but the rounding of the sum may still
+	 * exceed room by an ulp: the caller subtracts the result from room.
+	 */
+	taken = Min(taken, room);
 
 	Assert(taken >= 0. && taken <= Max(room, 0.));
 	return taken;
