@@ -21,9 +21,11 @@
  *
  * NOTES:
  * 1. Need to consider that cost may be potentially zero. What about totaltime?
- * 2. The wca_error behaves a little differently: normally, it should have a
- * positive value, or -1 if no nodes to be taken into account. Also, it may be
- * in [-1;0) range if total cost is zero.
+ * 2. twa_error and wca_error are weighted means of the node errors: each is
+ * Sum(e_i * w_i) / Sum(w_i) over the assessed nodes, so it lies between the
+ * smallest and the largest node error, whatever the plan size.  The weights
+ * are exclusive: the node's own time (or cost) without its children.  A
+ * metric is -1 if no nodes were assessed or all its weights are zero.
  */
 typedef struct PlanEstimatorContext
 {
@@ -43,7 +45,25 @@ typedef struct PlanEstimatorContext
 	bool	has_buffers;
 
 	double	totaltime; /* In msecs */
-	double	totalcost;
+
+	/*
+	 * Inclusive time (msecs, over all loops) and inclusive cost (total_cost
+	 * scaled by the actual loops) of the subtrees visited so far below the
+	 * current node: prediction_walker() subtracts them from the node's own
+	 * inclusive values to get its exclusive weights.
+	 */
+	double	subtree_time;
+	double	subtree_cost;
+
+	/* Sums of the exclusive time and cost weights of the assessed nodes */
+	double	twa_weight;
+	double	wca_weight;
+
+#ifdef USE_ASSERT_CHECKING
+	/* Range of the node errors: a weighted mean must stay within it */
+	double	min_error;
+	double	max_error;
+#endif
 
 	/* Number of nodes assessed */
 	int		nnodes;

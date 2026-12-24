@@ -32,6 +32,20 @@ Four error metrics are computed (all as rstats cumulative types tracking running
 - **twa_error**: Time-Weighted Average (TWA) - highlighting errors in time-consuming nodes
 - **wca_error**: Cost-Weighted Average (WCA) - highlighting errors in high-cost nodes according to the planner
 
+The two weighted metrics are weighted means, `Σ error_i × w_i / Σ w_i`, on the
+same scale as `avg_error`: each lies between the smallest and the largest node
+error, whatever the plan size.  The weights are exclusive, i.e. the node's own
+share without its children:
+- time: the node's execution time over all loops minus that of its children
+  (InitPlans and SubPlans included);
+- cost: the planner's `total_cost` scaled by the actual number of loops, minus
+  the same value of its children.  A `Limit` or `MIN()`/`MAX()` over an
+  expensive scan gets almost no weight itself, and the scan gets its own cost.
+
+Both are clamped at zero: a parallel-aware child sums the time of all the
+processes and may exceed its `Gather`, and a planned cost is only an
+approximation of the work done.
+
 Queries with high error values are candidates for investigation: missing indexes, outdated statistics, or planner limitations.
 
 ## Features
@@ -427,13 +441,13 @@ LIMIT 10;
 | `query` | text | The SQL query (normalised, with literals replaced by `$1`, `$2`, etc.) |
 | `avg_error` | rstats | Simple average of log-scale errors across plan nodes per execution. Tracks running statistics of average error values across query executions. |
 | `rms_error` | rstats | Root Mean Square (RMS) error per execution. Tracks running statistics of RMS error values across query executions. |
-| `twa_error` | rstats | Time-Weighted Average (TWA) error per execution. Tracks running statistics of TWA error values across query executions. |
-| `wca_error` | rstats | Cost-Weighted Average (WCA) error per execution. Tracks running statistics of WCA error values across query executions. |
+| `twa_error` | rstats | Time-Weighted Average (TWA) error per execution: the mean node error, each node weighted by its exclusive share of the execution time (needs per-node timing). Tracks running statistics of TWA error values across query executions. |
+| `wca_error` | rstats | Cost-Weighted Average (WCA) error per execution: the mean node error, each node weighted by its exclusive share of the planned cost, scaled by the actual loops. Tracks running statistics of WCA error values across query executions. |
 | `blks_accessed` | rstats | Running statistics of blocks accessed per execution. |
 | `temp_blks` | rstats | Running statistics of temp blocks (read + written) per execution. Temp blocks indicate sorts or hash joins spilling to disk, signaling insufficient work_mem. |
 | `exec_time` | rstats | Execution time per query in milliseconds. Tracks running statistics of execution times across query executions. |
-| `f_join_filter` | rstats | JOIN filtering factor - dimensionless time-weighted filtering overhead for JOIN nodes per execution. Calculated as (filtered_rows / produced_rows) × relative_time. Tracks running statistics across executions. Higher values indicate JOINs where excessive filtering significantly impacts query performance, suggesting potential for better join strategies, indexes, or query rewrites. |
-| `f_scan_filter` | rstats | Scan filtering factor - dimensionless time-weighted filtering overhead for scan nodes per execution. Calculated as (filtered_rows / produced_rows) × relative_time. Tracks running statistics across executions. Higher values indicate scans where many rows were fetched but filtered out, consuming significant query time - prime candidates for better indexes or predicate pushdown. |
+| `f_join_filter` | rstats | JOIN filtering factor - dimensionless time-weighted filtering overhead for JOIN nodes per execution. Calculated as (filtered_rows / produced_rows) × the node's exclusive share of the execution time, maximum over the JOIN nodes. Tracks running statistics across executions. Higher values indicate JOINs where excessive filtering significantly impacts query performance, suggesting potential for better join strategies, indexes, or query rewrites. |
+| `f_scan_filter` | rstats | Scan filtering factor - dimensionless time-weighted filtering overhead for scan nodes per execution. Calculated as (filtered_rows / produced_rows) × the node's exclusive share of the execution time, maximum over the scan nodes. Tracks running statistics across executions. Higher values indicate scans where many rows were fetched but filtered out, consuming significant query time - prime candidates for better indexes or predicate pushdown. |
 | `f_worst_splan` | rstats | Worst SubPlan factor per execution: (nloops / ln(nloops + 1)) × the SubPlan's share of the query's execution time, maximum over the SubPlans (needs per-node timing). Tracks running statistics across executions. SubPlans execute once per outer row, making their effective cost much higher than planned. High values indicate expensive correlated subqueries that may benefit from being rewritten as JOINs or lateral joins. |
 | `f_reread` | rstats | Parameterised scan factor per execution (needs per-node buffer usage: `effort = full`, or the query's own `EXPLAIN (ANALYZE, BUFFERS)`): how many full scans of a table its parameterised scan cost, weighted by the scan's share of the query's page accesses. A scan is parameterised when its plan refers to a parameter that changes from one execution of the node to the next: a Nested Loop parameter or a parameter of a correlated SubPlan. Results of uncorrelated InitPlans, the Gather rescan parameter and the EvalPlanQual parameter of LockRows and ModifyTable do not count, so a plain `SELECT ... FOR UPDATE`, `UPDATE` or `DELETE` gets no sample. For every executed parameterised scan of a heap, A is its page accesses (shared and local, hits and reads, over all loops; child bitmap index scans included; SubPlans and InitPlans the node evaluated in its filter, target list, TABLESAMPLE arguments or TID quals excluded, wherever the InitPlan is attached, and for a Bitmap Heap Scan also those in the index quals of its bitmap subtree) and P is the `relpages` of its heap - what one Seq Scan of the table would touch. That holds for index scans too: an Index Only Scan over an all-visible table touches mostly index pages, yet it is still compared with one pass over the heap. k = A / P is the number of full scans the parameterised access cost and s = A / page accesses of the query is its weight (shared and local hits and reads of the whole query, without temp blocks, which are not pages of any table); the factor is the maximum over parameterised scan nodes of k × s. k < 1 means the parameterisation paid off, k > 1 that it touched more pages than one full pass over the table, which points at the choice between a Nested Loop and a Hash or Merge Join. Hits and reads are counted alike: whether a page was in shared buffers depends on the workload, not on the plan. The factor is unbounded on purpose: a very bad query stands out at once. Non-parameterised scans add nothing, whether executed once or rescanned (e.g. the inner side of a Nested Loop without Materialize): repeated reading of the same data is a different class of planning error, measured by `f_rescan`. Scan nodes over relations with unknown size are skipped too: `relpages <= 0`, i.e. never vacuumed or analysed, or empty at that moment. So are nodes that scan no heap (Foreign, Custom, Function, CTE and Values scans; a Bitmap Index Scan counts as part of its Bitmap Heap Scan). If no scan node qualifies, no sample is added, so `rr_cnt` may be lower than `nexecs`: `rr_cnt` counts the executions that had a parameterised heap scan of a table with a known size, among those collected with per-node buffer usage. |
 | `f_rescan` | rstats | Non-parameterised rescan factor per execution (needs per-node buffer usage, as `f_reread`): how much of the query's page accesses went into reading the same data again. It covers the heap scans that are not parameterised, in the sense of `f_reread`, yet are executed more than once: the inner side of a Nested Loop without Materialize when the join clause cannot parameterise it, an uncorrelated SubPlan that is neither hashed nor materialised, a Gather on the inner side of a Nested Loop or inside a SubPlan (every rescan starts the workers and reads the table again), the outer side of a rescanned Hash Join. Each pass reads the same pages, so all passes but one are wasted. For every such scan, n is its number of passes: its loops per parallel participant (a Parallel Seq Scan run once by two workers and the leader reports 3 loops, but makes one pass), divided by the loops per participant of the root of the nearest enclosing correlated SubPlan or InitPlan, if any: the repetitions such a subquery causes have a new parameter value each time, so they are not rereads of the same data. A is the node's page accesses as they are, over all loops and participants, child bitmap index scans and the SubPlans the node evaluated included, since every pass runs them again. With g(n) = n / ln(n + 1), the same damping as the loop factor of `f_worst_splan`, and s = A / page accesses of the query, the factor is the maximum of g(n) × s over the scans with n > 1. g grows a little slower than n: 1.82 for 2 passes, 4.17 for 10, 145 for 1000. While the node does not dominate the query, s grows with n too. Like `f_reread`, the factor is unbounded and counts hits and reads alike. Materialize, CTE Scan and Memoize hits read their tuplestore, not the table, so they add nothing. If no scan was repeated, no sample is added: `rs_cnt` counts the executions that had a non-parameterised rescan, among those collected with per-node buffer usage. |
@@ -512,7 +526,7 @@ SELECT * FROM pg_track_optimizer_status;
 ```
   mode  | entries | mem_used | dsa_size | is_synced | format_version
 --------+---------+----------+----------+-----------+----------------
- normal |     412 |   671744 |  1048576 | f         |       20261225
+ normal |     412 |   671744 |  1048576 | f         |       20261226
 ```
 
 | Column | Type | Description |
@@ -542,10 +556,10 @@ Indicates consistent estimation errors across the plan. Possible causes:
 Suggests a few plan nodes with huge errors.
 
 ### High `twa_avg` (time-weighted average error)
-Normalises estimation error over execution time. Allows comparing queries with very different execution times.
+The mean error, each node weighted by its exclusive share of the execution time. It is on the same scale as `avg_avg`: `twa_avg ≫ avg_avg` means the errors sit in the nodes that dominate the execution time, `twa_avg ≪ avg_avg` that they sit in cheap nodes.
 
 ### High `wca_avg` (cost-weighted average error)
-Normalises estimation error over cost. It should help compare the estimation errors of queries with very different structures.
+The mean error, each node weighted by its exclusive share of the planned cost. Compared with `avg_avg` it tells whether the errors sit in the nodes the planner considered expensive. Compared with `twa_avg` it shows where the planner's view of the cost and the real time diverge.
 
 ### High `temp_avg` (temp blocks)
 Indicates queries using temp blocks, which signal work_mem issues rather than optimisation problems:

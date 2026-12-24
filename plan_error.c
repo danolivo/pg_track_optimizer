@@ -635,6 +635,13 @@ prediction_walker(PlanState *pstate, void *context)
 	double					relative_time;
 	double					node_error;
 	double					node_time; /* Time in msecs. */
+	double					node_cost;
+	double					excl_time;
+	double					excl_cost;
+	double					outer_time = ctx->subtree_time;
+	double					outer_cost = ctx->subtree_cost;
+	double					children_time;
+	double					children_cost;
 	double					outer_base = ctx->rescan_base;
 	double					rescan_base;
 
@@ -663,7 +670,21 @@ prediction_walker(PlanState *pstate, void *context)
 	rescan_base = ctx->rescan_base;
 	collect_boundaries(pstate, ctx);
 
+	/*
+	 * Collect the inclusive time and cost of the children: everything
+	 * planstate_tree_walker() visits, InitPlans and SubPlans included.
+	 */
+	ctx->subtree_time = ctx->subtree_cost = 0.;
 	planstate_tree_walker(pstate, prediction_walker, context);
+	children_time = ctx->subtree_time;
+	children_cost = ctx->subtree_cost;
+
+	/*
+	 * A node without instrumentation passes its children through to its
+	 * parent; any other exit below adds the node's own inclusive values.
+	 */
+	ctx->subtree_time = outer_time + children_time;
+	ctx->subtree_cost = outer_cost + children_cost;
 
 	ctx->rescan_base = outer_base;
 
@@ -713,6 +734,11 @@ prediction_walker(PlanState *pstate, void *context)
 #else
 			subplan_time = instr->total * 1000.;
 #endif
+			/*
+			 * Inclusive on purpose, unlike the twa_error weights: the
+			 * factor rates the whole SubPlan, its subtree included, as one
+			 * candidate for rewriting into a JOIN.
+			 */
 			relative_time = subplan_time / ctx->totaltime;
 
 			/*
@@ -759,6 +785,26 @@ prediction_walker(PlanState *pstate, void *context)
 	}
 	else
 		node_time = 0.0;
+
+	/*
+	 * Exclusive weights of the node.  The instrumented time sums all loops
+	 * already; the planner's total_cost is per loop, so scale it by the
+	 * actual loops: that charges the inner side of a Nested Loop and a
+	 * SubPlan for every execution.  The parent's total_cost includes the
+	 * planned cost of its children's executions, the actual loops replace the
+	 * planned ones in the subtraction.  That is not exact: the Nested Loop
+	 * cost counts the inner rescans at their rescan cost, a never executed
+	 * child subtracts nothing.  A weight needs no more.  The clamp absorbs
+	 * that, timing noise, and the Gather case, where the instrumentation of
+	 * a parallel-aware child sums all the processes and may exceed the wall
+	 * clock time (and the per-process cost) of its parent.
+	 */
+	Assert(pstate->plan->total_cost >= 0.);
+	node_cost = nloops * pstate->plan->total_cost;
+	excl_time = Max(node_time - children_time, 0.);
+	excl_cost = Max(node_cost - children_cost, 0.);
+	ctx->subtree_time += node_time;
+	ctx->subtree_cost += node_cost;
 
 	/*
 	 * The parameterised scan and rescan factors need buffer usage only, so
@@ -927,22 +973,25 @@ prediction_walker(PlanState *pstate, void *context)
 	node_error = fabs(log(real_rows / plan_rows));
 	ctx->avg_error += node_error;
 	ctx->rms_error += node_error * node_error;
+#ifdef USE_ASSERT_CHECKING
+	ctx->min_error = Min(ctx->min_error, node_error);
+	ctx->max_error = Max(ctx->max_error, node_error);
+#endif
+
+	/*
+	 * Weighted means: accumulate the numerators and the sums of the weights,
+	 * plan_error() divides one by the other.  The exclusive weights, unlike
+	 * inclusive ones, don't make every ancestor of an expensive node
+	 * expensive too, and a cheap root, e.g. a Limit over a Seq Scan, doesn't
+	 * inflate the weights of its subtree.
+	 */
 	if (ctx->has_timing)
 	{
-		relative_time = node_time / pstate->instrument->nloops / ctx->totaltime;
-		ctx->twa_error += node_error * relative_time;
+		ctx->twa_error += node_error * excl_time;
+		ctx->twa_weight += excl_time;
 	}
-	else
-		relative_time = 0.0;
-
-	/* Don't forget about very rare potential case of zero cost */
-	if (ctx->totalcost > 0.)
-	{
-		double	relative_cost;
-
-		relative_cost = pstate->plan->total_cost / ctx->totalcost;
-		ctx->wca_error += node_error * relative_cost;
-	}
+	ctx->wca_error += node_error * excl_cost;
+	ctx->wca_weight += excl_cost;
 
 	/*
 	 * Track maximum filtered rows for JOIN nodes.
@@ -951,13 +1000,17 @@ prediction_walker(PlanState *pstate, void *context)
 	 * join strategies or missing indexes.
 	 * Divide by nloops to get per-loop average, as with other metrics.
 	 *
-	 * The factor is weighted by relative_time to prioritize nodes that consume
-	 * significant query execution time. A high ratio of filtered/produced rows
-	 * matters more when the node is expensive. Normalizing by real_rows gives
-	 * us the relative overhead: how many rows we filter per row we produce.
-	 * Thus, jf_factor represents the time-weighted filtering overhead, helping
-	 * identify JOINs where excessive filtering significantly impacts overall
-	 * query performance.
+	 * The factor is weighted by the node's exclusive time share to prioritize
+	 * nodes that consume significant query execution time. A high ratio of
+	 * filtered/produced rows matters more when the node is expensive.
+	 * Normalizing by real_rows gives us the relative overhead: how many rows
+	 * we filter per row we produce. Thus, jf_factor represents the
+	 * time-weighted filtering overhead, helping identify JOINs where excessive
+	 * filtering significantly impacts overall query performance.
+	 *
+	 * The share is excl_time / twa_weight, but the sum is known only after
+	 * the walk: keep the maximum of ratio * excl_time, plan_error() divides
+	 * it.  A maximum commutes with a positive scale factor.
 	 */
 	if (IsA(pstate->plan, NestLoop) ||
 		IsA(pstate->plan, HashJoin) ||
@@ -972,7 +1025,7 @@ prediction_walker(PlanState *pstate, void *context)
 									 pstate->instrument->nfiltered2) / nloops);
 
 			if (jf_factor > 0.)
-				jf_factor *= relative_time / real_rows;
+				jf_factor *= excl_time / real_rows;
 
 			if (jf_factor > ctx->f_join_filter)
 				ctx->f_join_filter = jf_factor;
@@ -986,11 +1039,12 @@ prediction_walker(PlanState *pstate, void *context)
 	 * suggesting potential for better indexes or more selective predicates.
 	 * Divide by nloops to get per-loop average, as with other metrics.
 	 *
-	 * Similar to jf_factor, we weight by relative_time to emphasize leaf nodes
+	 * Similar to jf_factor, we weight by the exclusive time share (divided
+	 * out in plan_error() as well) to emphasize leaf nodes
 	 * where filtering overhead consumes substantial query time. Fetching 1000
 	 * rows but using only 10 is problematic, but only actionable if this node
 	 * takes significant time. Normalizing by real_rows gives the filtering
-	 * ratio (filtered/produced), and multiplying by relative_time yields a
+	 * ratio (filtered/produced), and multiplying by the time share yields a
 	 * time-weighted filtering cost. This helps surface scans that would benefit
 	 * most from better indexing or predicate pushdown.
 	 */
@@ -999,7 +1053,7 @@ prediction_walker(PlanState *pstate, void *context)
 		double	sf_factor = (pstate->instrument->nfiltered1 / nloops);
 
 		if (sf_factor > 0.)
-			sf_factor *= relative_time / real_rows;
+			sf_factor *= excl_time / real_rows;
 
 		if (sf_factor > ctx->f_scan_filter)
 			ctx->f_scan_filter = sf_factor;
@@ -1055,7 +1109,12 @@ plan_error(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 	if (ctx->totaltime <= 0.0)
 		return -1.0;
 
-	ctx->totalcost = queryDesc->plannedstmt->planTree->total_cost;
+	ctx->subtree_time = ctx->subtree_cost = 0.;
+	ctx->twa_weight = ctx->wca_weight = 0.;
+#ifdef USE_ASSERT_CHECKING
+	ctx->min_error = HUGE_VAL;
+	ctx->max_error = 0.;
+#endif
 	ctx->nnodes = 0;
 	ctx->counter = 0;
 	ctx->njoins = 0;
@@ -1124,11 +1183,39 @@ plan_error(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 	{
 		ctx->avg_error /= ctx->nnodes;
 		ctx->rms_error = sqrt(ctx->rms_error / ctx->nnodes);
-		if (ctx->has_timing)
-			ctx->twa_error /= ctx->nnodes;
+
+		/*
+		 * Weighted means, not divided by the number of nodes: the value stays
+		 * within the range of the node errors, on the scale of avg_error,
+		 * whatever the plan size.  If all the weights are zero there is
+		 * nothing to average with.  The time-weighted filter factors get the
+		 * deferred division by the sum of exclusive times here as well.
+		 */
+		if (ctx->has_timing && ctx->twa_weight > 0.)
+		{
+			ctx->twa_error /= ctx->twa_weight;
+			ctx->f_join_filter /= ctx->twa_weight;
+			ctx->f_scan_filter /= ctx->twa_weight;
+		}
 		else
-			ctx->twa_error = -1.;	/* not collected at this effort level */
-		ctx->wca_error /= ctx->nnodes;
+			/* not collected at this effort level, or no time to weigh by */
+			ctx->twa_error = ctx->f_join_filter = ctx->f_scan_filter = -1.;
+
+		if (ctx->wca_weight > 0.)
+			ctx->wca_error /= ctx->wca_weight;
+		else
+			ctx->wca_error = -1.;
+
+		/*
+		 * A weighted mean can't leave the range of the node errors.  Allow
+		 * for the rounding of the sums.
+		 */
+		Assert(ctx->twa_error == -1. ||
+			   (ctx->twa_error >= ctx->min_error * (1. - 1e-9) &&
+				ctx->twa_error <= ctx->max_error * (1. + 1e-9)));
+		Assert(ctx->wca_error == -1. ||
+			   (ctx->wca_error >= ctx->min_error * (1. - 1e-9) &&
+				ctx->wca_error <= ctx->max_error * (1. + 1e-9)));
 	}
 	else
 		/* No nodes considered - no estimation can be made. */
