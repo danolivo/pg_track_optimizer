@@ -87,7 +87,7 @@ PG_MODULE_MAGIC_EXT(
  * different shared memory layouts but the same file format would write the
  * same file under two unrelated locks.
  */
-#define PGTO_DATA_VERSION	20261224
+#define PGTO_DATA_VERSION	20261225
 
 /* Name of the root DSM segment of this layout version */
 #define PGTO_ROOT_NAME		EXTENSION_NAME "." CppAsString2(PGTO_DATA_VERSION)
@@ -135,8 +135,15 @@ typedef struct PgtoBudget
  */
 typedef struct PgtoRoot
 {
-	int					tranche_id;			/* for the DSA */
-	int					lock_tranche_id;	/* for the per-database locks */
+	/*
+	 * LWLock tranches of this layout version, so that waits show up in
+	 * pg_stat_activity under names of their own: the DSA, the partitions of
+	 * every dshash table (the directory and the per-database tables), and
+	 * the per-database flush locks.
+	 */
+	int					dsa_tranche_id;
+	int					hash_tranche_id;
+	int					flush_tranche_id;
 	dsa_handle			dsah;
 	dshash_table_handle	dirh;				/* the directory */
 
@@ -281,7 +288,12 @@ typedef struct DSMOptimizerTrackerEntry
 	dsa_pointer				query_ptr;			/* Pointer to query text in shared memory */
 } DSMOptimizerTrackerEntry;
 
-static const dshash_parameters dsh_params = {
+/*
+ * The tranche of the partition locks is allocated at runtime, when the root
+ * of this layout version is created, so it is filled in by
+ * pgto_set_hash_tranche() before any table is created or attached.
+ */
+static dshash_parameters dsh_params = {
 	sizeof(DSMOptimizerTrackerKey),
 	sizeof(DSMOptimizerTrackerEntry),
 	dshash_memcmp,
@@ -289,10 +301,10 @@ static const dshash_parameters dsh_params = {
 #if PG_VERSION_NUM >= 170000
 	dshash_memcpy,
 #endif
-	LWTRANCHE_PGSTATS_HASH
+	0
 };
 
-static const dshash_parameters dir_params = {
+static dshash_parameters dir_params = {
 	sizeof(Oid),
 	sizeof(PgtoDirEntry),
 	dshash_memcmp,
@@ -300,8 +312,15 @@ static const dshash_parameters dir_params = {
 #if PG_VERSION_NUM >= 170000
 	dshash_memcpy,
 #endif
-	LWTRANCHE_PGSTATS_HASH
+	0
 };
+
+static void
+pgto_set_hash_tranche(int tranche_id)
+{
+	dsh_params.tranche_id = tranche_id;
+	dir_params.tranche_id = tranche_id;
+}
 
 /* Shared state of this layout version, attached by pgto_attach_root() */
 static PgtoBudget *budget = NULL;
@@ -550,13 +569,17 @@ pgto_init_root(void *ptr, void *arg)
 	Assert(area == NULL && directory == NULL);
 
 #if PG_VERSION_NUM < 190000
-	state->lock_tranche_id = LWLockNewTrancheId();
-	state->tranche_id = LWLockNewTrancheId();
+	state->dsa_tranche_id = LWLockNewTrancheId();
+	state->hash_tranche_id = LWLockNewTrancheId();
+	state->flush_tranche_id = LWLockNewTrancheId();
 #else
-	state->lock_tranche_id = LWLockNewTrancheId("pgto_lock_tranche");
-	state->tranche_id = LWLockNewTrancheId("pgto_dshash_tranche");
+	state->dsa_tranche_id = LWLockNewTrancheId("pgto_dsa");
+	state->hash_tranche_id = LWLockNewTrancheId("pgto_hash");
+	state->flush_tranche_id = LWLockNewTrancheId("pgto_flush");
 #endif
-	area = dsa_create(state->tranche_id);
+	pgto_set_hash_tranche(state->hash_tranche_id);
+
+	area = dsa_create(state->dsa_tranche_id);
 	state->dsah = dsa_get_handle(area);
 	dsa_pin(area);
 
@@ -617,6 +640,7 @@ pgto_attach_root(void)
 					 errdetail("The data layout was changed without a change of the data version.")));
 
 		Assert(root->dirh != DSHASH_HANDLE_INVALID);
+		pgto_set_hash_tranche(root->hash_tranche_id);
 		area = dsa_attach(root->dsah);
 		directory = dshash_attach(area, &dir_params, root->dirh, NULL);
 	}
@@ -624,8 +648,10 @@ pgto_attach_root(void)
 	dsa_pin_mapping(area);
 
 #if PG_VERSION_NUM < 190000
-	LWLockRegisterTranche(root->lock_tranche_id, "pgto_lock_tranche");
-	LWLockRegisterTranche(root->tranche_id, "pgto_dshash_tranche");
+	/* Names are backend-local before PostgreSQL 19: register them here */
+	LWLockRegisterTranche(root->dsa_tranche_id, "pgto_dsa");
+	LWLockRegisterTranche(root->hash_tranche_id, "pgto_hash");
+	LWLockRegisterTranche(root->flush_tranche_id, "pgto_flush");
 #endif
 
 	MemoryContextSwitchTo(mctx);
@@ -727,7 +753,7 @@ pgto_store_open(Oid dbOid, bool create, PgtoStore *store)
 	state_ptr = dsa_allocate0(area, sizeof(PgtoDbState));
 	state = (PgtoDbState *) dsa_get_address(area, state_ptr);
 	state->dbOid = dbOid;
-	LWLockInitialize(&state->lock, root->lock_tranche_id);
+	LWLockInitialize(&state->lock, root->flush_tranche_id);
 	state->dropped = false;
 	pg_atomic_init_u32(&state->need_syncing, 0);
 

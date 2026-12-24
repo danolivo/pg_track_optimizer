@@ -426,7 +426,7 @@ SELECT * FROM pg_track_optimizer_status;
 ```
   mode  | entries | mem_used | dsa_size | is_synced | format_version
 --------+---------+----------+----------+-----------+----------------
- normal |     412 |   671744 |  1048576 | f         |       20261224
+ normal |     412 |   671744 |  1048576 | f         |       20261225
 ```
 
 | Column | Type | Description |
