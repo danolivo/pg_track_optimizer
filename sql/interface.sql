@@ -21,6 +21,15 @@ FROM pg_track_optimizer_status;
 -- extension nor a fresh install may relocate it elsewhere.
 ALTER EXTENSION pg_track_optimizer SET SCHEMA public;
 
+-- An SQL definition older than the library, with fewer output columns, is
+-- reported instead of being filled past its descriptor.
+CREATE FUNCTION pto_stale_definition(OUT dboid oid, OUT queryid bigint)
+RETURNS SETOF record
+AS '$libdir/pg_track_optimizer', 'pg_track_optimizer'
+LANGUAGE C STRICT VOLATILE;
+SELECT * FROM pto_stale_definition();
+DROP FUNCTION pto_stale_definition;
+
 SELECT * FROM pg_track_optimizer_reset();
 DROP EXTENSION pg_track_optimizer;
 CREATE EXTENSION pg_track_optimizer SCHEMA public;

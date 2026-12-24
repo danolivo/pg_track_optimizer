@@ -38,7 +38,7 @@ typedef struct PlanEstimatorContext
 	/*
 	 * Whether per-node buffer usage (INSTRUMENT_BUFFERS) was collected for
 	 * this execution.  Only effort = full (or EXPLAIN (ANALYZE, BUFFERS))
-	 * provides it; without it f_reread is reported as -1.
+	 * provides it; without it f_reread and f_rescan are reported as -1.
 	 */
 	bool	has_buffers;
 
@@ -70,7 +70,7 @@ typedef struct PlanEstimatorContext
 	/*
 	 * Relation page accesses of the whole query: shared and local, hits and
 	 * reads.  Unlike blks_accessed it excludes temp blocks, which are not
-	 * pages of any relation.  Denominator of f_reread.
+	 * pages of any relation.  Denominator of f_reread and f_rescan.
 	 */
 	int64	page_accesses;
 
@@ -113,6 +113,33 @@ typedef struct PlanEstimatorContext
 	 * parameterised scan of a table with known relpages.
 	 */
 	double	f_reread;
+
+	/*
+	 * Non-parameterised rescan factor.
+	 *
+	 * For a non-parameterised scan, A is its page accesses over all loops,
+	 * SubPlans and InitPlans it evaluated included, and n is the number of
+	 * its passes per execution of its repetition boundary (see
+	 * rescan_node()); each pass reads the same pages:
+	 *   g(n) = n / ln(n + 1)          - the loop factor of f_worst_splan
+	 *   s = A / A_query               - the node's share of the query
+	 *   f_rescan = max over such scans with n > 1 of g(n) * s
+	 * Do not bound it, as f_reread.
+	 *
+	 * -1 (not collected) without per-node buffer usage or without such a
+	 * scan.
+	 */
+	double	f_rescan;
+
+	/*
+	 * Loops per participant of the root of the nearest enclosing correlated
+	 * SubPlan or InitPlan of the node being walked, 1 outside of them.  The
+	 * repetitions it causes are parameterised: f_rescan leaves them out.
+	 */
+	double	rescan_base;
+
+	/* Roots of the correlated SubPlans and InitPlans seen so far */
+	List	   *boundary_roots;
 
 	/*
 	 * Parameters seen so far that do not parameterise a scan.  See

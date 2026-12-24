@@ -173,24 +173,13 @@ node_expr_refs(PlanState *pstate, NodeExprRefs *refs)
 }
 
 /*
- * Returns relpages of the heap a scan node reads, from the relcache.
- *
- * Index scans get the heap size too, not the index size: the factor compares
- * a parameterised scan with one Seq Scan of its table.
- *
- * Returns -1 for a node that scans no heap (joins, Bitmap Index Scan,
- * Foreign/Custom/CTE/Function/Values scans) and for relpages <= 0: never
- * vacuumed or analysed, or empty at that moment, which says nothing about
- * the table size.
- *
- * No smgrnblocks(): the factor is a statistic, and ExecutorEnd must stay
- * cheap.
+ * Returns true for a scan node that reads a heap.  Not for joins, Bitmap
+ * Index Scan (part of its Bitmap Heap Scan) and Foreign/Custom/CTE/Function/
+ * Values scans.
  */
-static double
-scan_heap_pages(PlanState *pstate)
+static bool
+heap_scan_node(PlanState *pstate)
 {
-	Relation	rel;
-
 	switch (nodeTag(pstate))
 	{
 		case T_SeqScanState:
@@ -200,12 +189,35 @@ scan_heap_pages(PlanState *pstate)
 		case T_IndexScanState:
 		case T_IndexOnlyScanState:
 		case T_BitmapHeapScanState:
-			/* All of them embed a ScanState */
-			rel = ((ScanState *) pstate)->ss_currentRelation;
-			break;
+			return true;
 		default:
-			return -1.;
+			return false;
 	}
+}
+
+/*
+ * Returns relpages of the heap a scan node reads, from the relcache.
+ *
+ * Index scans get the heap size too, not the index size: the factor compares
+ * a parameterised scan with one Seq Scan of its table.
+ *
+ * Returns -1 for a node that scans no heap (see heap_scan_node()) and for
+ * relpages <= 0: never vacuumed or analysed, or empty at that moment, which
+ * says nothing about the table size.
+ *
+ * No smgrnblocks(): the factor is a statistic, and ExecutorEnd must stay
+ * cheap.
+ */
+static double
+scan_heap_pages(PlanState *pstate)
+{
+	Relation	rel;
+
+	if (!heap_scan_node(pstate))
+		return -1.;
+
+	/* All of them embed a ScanState */
+	rel = ((ScanState *) pstate)->ss_currentRelation;
 
 	if (rel == NULL || rel->rd_rel->relpages <= 0)
 		return -1.;
@@ -330,7 +342,10 @@ collect_fixed_params(PlanState *pstate, PlanEstimatorContext *ctx)
  * The parameters collected by collect_fixed_params() do not count: they are
  * set once per query or only signal a rescan.  A non-parameterised scan that
  * is rescanned rereads the same pages: a different class of planning error,
- * not measured by f_reread.
+ * measured by f_rescan, not by f_reread.
+ *
+ * Applied to the root of a SubPlan or InitPlan, it tells whether the
+ * subquery is correlated: recomputed with a new parameter value.
  */
 static bool
 node_parameterised(PlanState *pstate, PlanEstimatorContext *ctx)
@@ -487,6 +502,123 @@ reread_node(PlanState *pstate, PlanEstimatorContext *ctx,
 }
 
 /*
+ * Returns the loops of an executed plan node per parallel participant.
+ *
+ * After ExecParallelCleanup() a node's nloops is the sum over the leader and
+ * all workers, so a Parallel Seq Scan run by two workers and the leader has
+ * nloops = 3 after a single pass.  Dividing by the participants that executed
+ * the node gives the passes: 1 for that scan, the number of rescans for a
+ * parallel subtree below a rescanned Gather.  A worker slot that was never
+ * launched has nloops = 0 and does not count, nor does a leader that did not
+ * execute the node.
+ *
+ * Every worker of a non-parallel-aware subtree below Gather reads all of it,
+ * but at the same time, not again: the division leaves that duplication out.
+ *
+ * Worker slots accumulate over Gather rescans, and the number of launched
+ * workers may change from one rescan to the next: the result is then an
+ * approximation, good enough for a qualitative statistic.
+ */
+static double
+loops_per_participant(PlanState *pstate)
+{
+	double		nloops = pstate->instrument->nloops;
+	double		wloops = 0.;
+	int			participants = 0;
+
+	if (pstate->worker_instrument == NULL)
+		return nloops;
+
+	for (int i = 0; i < pstate->worker_instrument->num_workers; i++)
+	{
+		double		n = pstate->worker_instrument->instrument[i].nloops;
+
+		if (n > 0.)
+		{
+			participants++;
+			wloops += n;
+		}
+	}
+
+	/* The leader's own loops: the rest of the aggregated count */
+	if (nloops - wloops > 0.)
+		participants++;
+
+	return participants > 0 ? nloops / participants : nloops;
+}
+
+/*
+ * Registers the roots of the node's correlated InitPlans and SubPlans as
+ * repetition boundaries for f_rescan: see rescan_node().  ctx->fixed_params
+ * must already hold the parameters set by the node and its ancestors.
+ */
+static void
+collect_boundaries(PlanState *pstate, PlanEstimatorContext *ctx)
+{
+	foreach_node(SubPlanState, sps, pstate->initPlan)
+	{
+		if (node_parameterised(sps->planstate, ctx))
+			ctx->boundary_roots = lappend(ctx->boundary_roots, sps->planstate);
+	}
+
+	foreach_node(SubPlanState, sps, pstate->subPlan)
+	{
+		if (node_parameterised(sps->planstate, ctx))
+			ctx->boundary_roots = lappend(ctx->boundary_roots, sps->planstate);
+	}
+}
+
+/*
+ * Raises ctx->f_rescan to the factor of one executed plan node, if the node
+ * is a non-parameterised heap scan executed more than once per execution of
+ * its repetition boundary.  See f_rescan in plan_error.h.
+ *
+ * base is the loops per participant of the root of the nearest enclosing
+ * correlated SubPlan or InitPlan, 1 outside of them.  Each call of such a
+ * subquery has a new parameter value, so its repetitions are parameterised
+ * ones, not rereads of the same data; only the passes within one call count
+ * here.  The repetitions caused by an uncorrelated SubPlan do count: it
+ * returns the same result on every call.
+ *
+ * A is the node's page accesses as they are: its child Bitmap Index Scans and
+ * the SubPlans it evaluated are run again on every pass, so they are part of
+ * the cost of the repetition.  An uncorrelated InitPlan is evaluated once,
+ * yet its pages stay in A: an accepted overestimate.
+ */
+static void
+rescan_node(PlanState *pstate, PlanEstimatorContext *ctx, double base)
+{
+	double		passes;
+	double		accesses;
+	double		factor;
+
+	if (!ctx->has_buffers || !heap_scan_node(pstate) || base <= 0.)
+		return;
+
+	/* A parameterised scan reads new pages on every pass: see f_reread */
+	if (node_parameterised(pstate, ctx))
+		return;
+
+	/* Not even a zero for a single pass: rs_avg averages over rescans only */
+	passes = loops_per_participant(pstate) / base;
+	if (passes <= 1.)
+		return;
+
+	accesses = node_page_accesses(pstate);
+
+	/* g(n) * (A / A_query), g damped like the f_worst_splan loop factor */
+	if (ctx->page_accesses > 0)
+		factor = passes / log(passes + 1.) *
+			(accesses / (double) ctx->page_accesses);
+	else
+		factor = 0.;
+
+	/* f_rescan starts at -1: the first qualifying node makes it defined */
+	if (factor > ctx->f_rescan)
+		ctx->f_rescan = factor;
+}
+
+/*
  * prediction_walker
  *		planstate_tree_walker() callback: walks the subtree, then folds the
  *		node into the PlanEstimatorContext passed as context.  Always returns
@@ -503,6 +635,8 @@ prediction_walker(PlanState *pstate, void *context)
 	double					relative_time;
 	double					node_error;
 	double					node_time; /* Time in msecs. */
+	double					outer_base = ctx->rescan_base;
+	double					rescan_base;
 
 	/* At first, increment the counter */
 	ctx->counter++;
@@ -515,7 +649,23 @@ prediction_walker(PlanState *pstate, void *context)
 	 */
 	collect_fixed_params(pstate, ctx);
 
+	/*
+	 * The root of a correlated SubPlan or InitPlan starts a new repetition
+	 * boundary for f_rescan, its subtree included.  InstrEndLoop() is
+	 * idempotent, so finishing the root's loop before its subtree is fine.
+	 */
+	if (pstate->instrument != NULL &&
+		list_member_ptr(ctx->boundary_roots, pstate))
+	{
+		InstrEndLoop(pstate->instrument);
+		ctx->rescan_base = loops_per_participant(pstate);
+	}
+	rescan_base = ctx->rescan_base;
+	collect_boundaries(pstate, ctx);
+
 	planstate_tree_walker(pstate, prediction_walker, context);
+
+	ctx->rescan_base = outer_base;
 
 	/* The SubPlan factor is a time ratio: nothing to compute without timing */
 	if (pstate->subPlan != NIL && ctx->has_timing)
@@ -611,10 +761,10 @@ prediction_walker(PlanState *pstate, void *context)
 		node_time = 0.0;
 
 	/*
-	 * The parameterised scan factor needs buffer usage only, so evaluate it
-	 * before the timing-based early exit below.  InitPlans are charged on
-	 * every executed node, scan or not, so that a later scan is not charged
-	 * an InitPlan that an earlier node evaluated.
+	 * The parameterised scan and rescan factors need buffer usage only, so
+	 * evaluate them before the timing-based early exit below.  InitPlans are
+	 * charged on every executed node, scan or not, so that a later scan is
+	 * not charged an InitPlan that an earlier node evaluated.
 	 */
 	if (nloops > 0.0 && ctx->has_buffers)
 	{
@@ -624,6 +774,7 @@ prediction_walker(PlanState *pstate, void *context)
 		node_expr_refs(pstate, &refs);
 		initplan_accesses = charge_initplans(&refs, ctx);
 		reread_node(pstate, ctx, &refs, initplan_accesses);
+		rescan_node(pstate, ctx, rescan_base);
 	}
 
 	if (nloops <= 0.0 || (ctx->has_timing && node_time <= 0.0))
@@ -881,6 +1032,11 @@ plan_error(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 	ctx->f_reread = -1.;
 	ctx->fixed_params = NULL;
 	ctx->initplans = NIL;
+
+	/* Defined (>= 0) from the first non-parameterised scan rescanned */
+	ctx->f_rescan = -1.;
+	ctx->rescan_base = 1.;
+	ctx->boundary_roots = NIL;
 
 	ctx->avg_error = 0.;
 	ctx->rms_error = 0.;
