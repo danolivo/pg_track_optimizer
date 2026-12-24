@@ -302,7 +302,7 @@ CREATE VIEW pg_track_optimizer AS SELECT
   t.f_scan_filter -> 'count' AS sf_cnt,
   t.f_scan_filter -> 'mean' AS sf_avg, t.f_scan_filter -> 'stddev' AS sf_dev,
 
-  /* Worst SubPlan cost factor (nloops * cost) statistics */
+  /* Worst SubPlan factor (nloops / ln(nloops + 1) * time share) statistics */
   t.f_worst_splan -> 'min' AS sp_min, t.f_worst_splan -> 'max' AS sp_max,
   t.f_worst_splan -> 'count' AS sp_cnt,
   t.f_worst_splan -> 'mean' AS sp_avg, t.f_worst_splan -> 'stddev' AS sp_dev,
