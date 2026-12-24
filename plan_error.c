@@ -681,7 +681,8 @@ prediction_walker(PlanState *pstate, void *context)
 
 	/*
 	 * A node without instrumentation passes its children through to its
-	 * parent; any other exit below adds the node's own inclusive values.
+	 * parent; an instrumented one passes its own inclusive values instead,
+	 * see below.
 	 */
 	ctx->subtree_time = outer_time + children_time;
 	ctx->subtree_cost = outer_cost + children_cost;
@@ -803,8 +804,9 @@ prediction_walker(PlanState *pstate, void *context)
 	node_cost = nloops * pstate->plan->total_cost;
 	excl_time = Max(node_time - children_time, 0.);
 	excl_cost = Max(node_cost - children_cost, 0.);
-	ctx->subtree_time += node_time;
-	ctx->subtree_cost += node_cost;
+	/* The node's inclusive values replace those of its children */
+	ctx->subtree_time = outer_time + node_time;
+	ctx->subtree_cost = outer_cost + node_cost;
 
 	/*
 	 * The parameterised scan and rescan factors need buffer usage only, so
