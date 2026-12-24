@@ -13,6 +13,7 @@
 
 #include "postgres.h"
 
+#include <float.h>
 #include <math.h>
 
 #include "executor/instrument.h"
@@ -25,13 +26,54 @@
 
 /*
  * An InitPlan seen on the way down the plan tree, waiting for the plan node
- * whose expression evaluated it.  See charge_initplans().
+ * whose expression evaluated it.  See charge_initplans() and
+ * charge_initplan_time().
  */
 typedef struct PendingInitPlan
 {
 	SubPlanState *sps;
-	bool		charged;		/* attributed to a node already */
+
+	/* The node taken as the one that evaluated it, NULL until found */
+	PlanState  *evaluator;
+
+	/*
+	 * Inclusive time of the InitPlan not yet subtracted from the exclusive
+	 * time of any node, msecs; -1 until first needed.
+	 */
+	double		time_left;
 } PendingInitPlan;
+
+/*
+ * Inclusive time of a plan node over all its loops (and, below a Gather, all
+ * its participants), in msecs.  0 without instrumentation.  The caller must
+ * know that per-node timing was collected.
+ */
+static double
+node_incl_time(PlanState *pstate)
+{
+	if (pstate == NULL || pstate->instrument == NULL)
+		return 0.;
+
+	/* Idempotent: the node may be finished already */
+	InstrEndLoop(pstate->instrument);
+
+#if PG_VERSION_NUM >= 190000
+	return INSTR_TIME_IS_ZERO(pstate->instrument->instr.total) ? 0. :
+		INSTR_TIME_GET_MILLISEC(pstate->instrument->instr.total);
+#else
+	return pstate->instrument->total * 1000.;
+#endif
+}
+
+/* Returns the time of an InitPlan still to be subtracted somewhere */
+static double
+initplan_time_left(PendingInitPlan *pending)
+{
+	if (pending->time_left < 0.)
+		pending->time_left = node_incl_time(pending->sps->planstate);
+
+	return pending->time_left;
+}
 
 /*
  * PARAM_EXEC parameters and SubPlans referenced by the expressions that a
@@ -93,7 +135,8 @@ bitmap_expr_refs(Plan *plan, NodeExprRefs *refs)
  * InitPlans they evaluate are part of the node's instrumentation: quals,
  * target list, join quals, a Result's one-time filter, the TABLESAMPLE
  * arguments of a Sample Scan, the TID quals of a Tid Scan or Tid Range Scan,
- * and the index quals of a Bitmap Heap Scan's bitmap subtree.
+ * the index quals of a Bitmap Heap Scan's bitmap subtree, and the parameter
+ * of the WITH query a CTE Scan reads.
  *
  * TABLESAMPLE arguments and TID quals belong here: SampleNext(), TidNext()
  * and TidRangeNext() evaluate them inside the scan's ExecProcNode(), and a
@@ -166,6 +209,16 @@ node_expr_refs(PlanState *pstate, NodeExprRefs *refs)
 		case T_TidRangeScan:
 			expr_refs_walker((Node *) ((TidRangeScan *) plan)->tidrangequals,
 							 refs);
+			break;
+		case T_CteScan:
+
+			/*
+			 * The WITH query is an InitPlan setting cteParam.  A CTE Scan
+			 * pulls its tuples from inside its own ExecProcNode(), so it is an
+			 * evaluator of that InitPlan, whatever its quals refer to.
+			 */
+			refs->paramids = bms_add_member(refs->paramids,
+											((CteScan *) plan)->cteParam);
 			break;
 		default:
 			break;
@@ -280,7 +333,8 @@ collect_fixed_params(PlanState *pstate, PlanEstimatorContext *ctx)
 		PendingInitPlan *pending = palloc(sizeof(PendingInitPlan));
 
 		pending->sps = sps;
-		pending->charged = false;
+		pending->evaluator = NULL;
+		pending->time_left = -1.;
 		ctx->initplans = lappend(ctx->initplans, pending);
 
 		/* The ancestors' parameters are already collected */
@@ -294,7 +348,8 @@ collect_fixed_params(PlanState *pstate, PlanEstimatorContext *ctx)
 
 	/*
 	 * Gather evaluates the InitPlans listed in initParam itself, before it
-	 * starts the workers: no node below gets their buffer accesses.
+	 * starts the workers: no node below gets their buffer accesses or time.
+	 * Claim them now, before the nodes below are walked.
 	 */
 	if (IsA(plan, Gather) || IsA(plan, GatherMerge))
 	{
@@ -303,10 +358,16 @@ collect_fixed_params(PlanState *pstate, PlanEstimatorContext *ctx)
 
 		foreach_ptr(PendingInitPlan, pending, ctx->initplans)
 		{
+			if (pending->evaluator != NULL)
+				continue;
+
 			foreach_int(setparam, pending->sps->subplan->setParam)
 			{
 				if (bms_is_member(setparam, initparam))
-					pending->charged = true;
+				{
+					pending->evaluator = pstate;
+					break;
+				}
 			}
 		}
 	}
@@ -406,9 +467,22 @@ subplan_accesses(PlanState *pstate, NodeExprRefs *refs, Bitmapset **seen)
 	return accesses;
 }
 
+/* Returns true if refs refer to an output of the InitPlan */
+static bool
+initplan_referenced(PendingInitPlan *pending, NodeExprRefs *refs)
+{
+	foreach_int(setparam, pending->sps->subplan->setParam)
+	{
+		if (bms_is_member(setparam, refs->paramids))
+			return true;
+	}
+
+	return false;
+}
+
 /*
- * Returns the page accesses of the InitPlans that this executed plan node
- * evaluated, and marks them charged.
+ * Takes this executed plan node as the evaluator of the InitPlans it refers
+ * to that have none yet, and returns the page accesses of those InitPlans.
  *
  * An InitPlan is evaluated lazily, by the first expression that reads one of
  * its outputs, wherever the InitPlan is attached: usually to the top node of
@@ -424,27 +498,96 @@ subplan_accesses(PlanState *pstate, NodeExprRefs *refs, Bitmapset **seen)
  * classes) the outer side is charged instead of the inner one.
  */
 static double
-charge_initplans(NodeExprRefs *refs, PlanEstimatorContext *ctx)
+charge_initplans(PlanState *pstate, NodeExprRefs *refs,
+				 PlanEstimatorContext *ctx)
 {
 	double		accesses = 0.;
 
 	foreach_ptr(PendingInitPlan, pending, ctx->initplans)
 	{
-		if (pending->charged)
+		if (pending->evaluator != NULL || !initplan_referenced(pending, refs))
 			continue;
 
-		foreach_int(setparam, pending->sps->subplan->setParam)
-		{
-			if (bms_is_member(setparam, refs->paramids))
-			{
-				accesses += node_page_accesses(pending->sps->planstate);
-				pending->charged = true;
-				break;
-			}
-		}
+		accesses += node_page_accesses(pending->sps->planstate);
+		pending->evaluator = pstate;
 	}
 
 	return accesses;
+}
+
+/*
+ * Returns the part of the InitPlans' time that this plan node holds in its
+ * inclusive time without having them as children, at most room msecs, and
+ * subtracts it from their time_left.  charge_initplans() must have been
+ * called for the node.
+ *
+ * The node holds the time of the InitPlans it evaluated: the ones it was
+ * taken as the evaluator of, here or by the Gather case of
+ * collect_fixed_params().  A WITH query is the exception: every CTE Scan
+ * reading it pulls a part of its tuples, in an order the walk cannot know, so
+ * each of them takes what fits in its room, first come first served.
+ *
+ * Whatever no evaluator takes, e.g. the time of an InitPlan whose evaluator
+ * was guessed wrong, is subtracted at the node the InitPlan is attached to:
+ * see release_initplans().  Every InitPlan's time is thus subtracted once, as
+ * the time of a child is.
+ */
+static double
+charge_initplan_time(PlanState *pstate, NodeExprRefs *refs,
+					 PlanEstimatorContext *ctx, double room)
+{
+	double		taken = 0.;
+
+	foreach_ptr(PendingInitPlan, pending, ctx->initplans)
+	{
+		double		time;
+
+		if (pending->evaluator != pstate &&
+			!(pending->sps->subplan->subLinkType == CTE_SUBLINK &&
+			  initplan_referenced(pending, refs)))
+			continue;
+
+		time = Min(initplan_time_left(pending), room - taken);
+		if (time <= 0.)
+			continue;
+
+		pending->time_left -= time;
+		taken += time;
+	}
+
+	Assert(taken >= 0. && taken <= Max(room, 0.));
+	return taken;
+}
+
+/*
+ * Returns the time left of the InitPlans attached to this plan node, which no
+ * evaluator below has taken, and closes them: nothing is left to subtract.
+ */
+static double
+release_initplans(PlanState *pstate, PlanEstimatorContext *ctx)
+{
+	double		time = 0.;
+
+	foreach_node(SubPlanState, sps, pstate->initPlan)
+	{
+		bool		found PG_USED_FOR_ASSERTS_ONLY = false;
+
+		foreach_ptr(PendingInitPlan, pending, ctx->initplans)
+		{
+			if (pending->sps != sps)
+				continue;
+
+			time += initplan_time_left(pending);
+			pending->time_left = 0.;
+			found = true;
+			break;
+		}
+
+		/* collect_fixed_params() registers every InitPlan of the node */
+		Assert(found);
+	}
+
+	return time;
 }
 
 /*
@@ -619,59 +762,35 @@ rescan_node(PlanState *pstate, PlanEstimatorContext *ctx, double base)
 }
 
 /*
- * prediction_walker
- *		planstate_tree_walker() callback: walks the subtree, then folds the
- *		node into the PlanEstimatorContext passed as context.  Always returns
- *		false, so that the whole tree is visited.
+ * assess_node
+ *		Folds one plan node into the PlanEstimatorContext, once its subtree has
+ *		been walked.  children_time and children_cost are the sums of the
+ *		inclusive times and of the planned total costs of its direct children,
+ *		SubPlans and InitPlans included.  Returns the inclusive time of the
+ *		node over all its loops, in msecs, 0 without per-node timing.
  */
-static bool
-prediction_walker(PlanState *pstate, void *context)
+static double
+assess_node(PlanState *pstate, PlanEstimatorContext *ctx, double rescan_base,
+			bool leaf, double children_time, double children_cost)
 {
-	double					plan_rows,
-							real_rows = 0;
-	PlanEstimatorContext   *ctx = (PlanEstimatorContext *) context;
-	double					nloops;
-	int						tmp_counter;
-	double					relative_time;
-	double					node_error;
-	double					node_time; /* Time in msecs. */
-	double					outer_base = ctx->rescan_base;
-	double					rescan_base;
-
-	/* At first, increment the counter */
-	ctx->counter++;
-
-	tmp_counter = ctx->counter;
-
-	/*
-	 * Before descending: node_parameterised() of the scans below must know
-	 * the parameters this node sets for them.
-	 */
-	collect_fixed_params(pstate, ctx);
-
-	/*
-	 * The root of a correlated SubPlan or InitPlan starts a new repetition
-	 * boundary for f_rescan, its subtree included.  InstrEndLoop() is
-	 * idempotent, so finishing the root's loop before its subtree is fine.
-	 */
-	if (pstate->instrument != NULL &&
-		list_member_ptr(ctx->boundary_roots, pstate))
-	{
-		InstrEndLoop(pstate->instrument);
-		ctx->rescan_base = loops_per_participant(pstate);
-	}
-	rescan_base = ctx->rescan_base;
-	collect_boundaries(pstate, ctx);
-
-	planstate_tree_walker(pstate, prediction_walker, context);
-
-	ctx->rescan_base = outer_base;
+	double		plan_rows,
+				real_rows = 0;
+	double		nloops;
+	double		relative_time;
+	double		node_error;
+	double		node_time;		/* Inclusive time over all loops, msecs */
+	double		excl_time = 0.; /* Exclusive time over all loops, msecs */
+	double		cost_weight;
 
 	/* The SubPlan factor is a time ratio: nothing to compute without timing */
 	if (pstate->subPlan != NIL && ctx->has_timing)
 	{
 		/*
 		 * Analyze SubPlans to find the worst cost factor.
+		 *
+		 * Unlike the time weights of twa_error and the f_*_filter factors,
+		 * the SubPlan time here is inclusive on purpose: the whole subtree is
+		 * what a JOIN conversion would replace.
 		 *
 		 * SubPlans are correlated subqueries that execute multiple times
 		 * (once per outer row). We calculate a dimensionless factor that
@@ -739,23 +858,34 @@ prediction_walker(PlanState *pstate, void *context)
 	}
 
 	if (!pstate->instrument)
-		return false;
+		return 0.;
 
 	/*
 	 * Finish the node before analysis. And only after that we can touch any
 	 * instrument fields.
 	 */
-
 	InstrEndLoop(pstate->instrument);
 	nloops = pstate->instrument->nloops;
+
 	if (ctx->has_timing)
 	{
-#if PG_VERSION_NUM >= 190000
-		node_time = INSTR_TIME_IS_ZERO(pstate->instrument->instr.total) ? 0.0 :
-						INSTR_TIME_GET_MILLISEC(pstate->instrument->instr.total);
-#else
-		node_time = pstate->instrument->total * 1000.;
-#endif
+		node_time = node_incl_time(pstate);
+
+		/*
+		 * The InitPlans attached to the node were walked as its children, but
+		 * their time is inside the node that evaluated them, which may be any
+		 * node below.  Take them out here: charge_initplan_time() and
+		 * release_initplans() subtract it where it belongs.
+		 */
+		foreach_node(SubPlanState, sps, pstate->initPlan)
+			children_time -= node_incl_time(sps->planstate);
+
+		/*
+		 * Clamped: timing noise, and below a Gather the children's time is
+		 * summed over all the participants, which may exceed the wall-clock
+		 * time of the Gather itself.
+		 */
+		excl_time = Max(node_time - children_time, 0.);
 	}
 	else
 		node_time = 0.0;
@@ -764,25 +894,40 @@ prediction_walker(PlanState *pstate, void *context)
 	 * The parameterised scan and rescan factors need buffer usage only, so
 	 * evaluate them before the timing-based early exit below.  InitPlans are
 	 * charged on every executed node, scan or not, so that a later scan is
-	 * not charged an InitPlan that an earlier node evaluated.
+	 * not charged an InitPlan that an earlier node evaluated.  Without buffer
+	 * usage the expressions are only looked at when there is an InitPlan
+	 * whose time may need to be moved.
 	 */
-	if (nloops > 0.0 && ctx->has_buffers)
+	if (nloops > 0.0 &&
+		(ctx->has_buffers || (ctx->has_timing && ctx->initplans != NIL)))
 	{
 		NodeExprRefs refs;
 		double		initplan_accesses;
 
 		node_expr_refs(pstate, &refs);
-		initplan_accesses = charge_initplans(&refs, ctx);
-		reread_node(pstate, ctx, &refs, initplan_accesses);
-		rescan_node(pstate, ctx, rescan_base);
+		initplan_accesses = charge_initplans(pstate, &refs, ctx);
+
+		if (ctx->has_buffers)
+		{
+			reread_node(pstate, ctx, &refs, initplan_accesses);
+			rescan_node(pstate, ctx, rescan_base);
+		}
+
+		if (ctx->has_timing)
+			excl_time -= charge_initplan_time(pstate, &refs, ctx, excl_time);
 	}
+
+	if (ctx->has_timing && pstate->initPlan != NIL)
+		excl_time = Max(excl_time - release_initplans(pstate, ctx), 0.);
+
+	Assert(excl_time >= 0.);
 
 	if (nloops <= 0.0 || (ctx->has_timing && node_time <= 0.0))
 		/*
 		 * Skip 'never executed' case or "0-Tuple situation" and the case of
 		 * manual switching off of the timing instrumentation
 		 */
-		return false;
+		return node_time;
 
 	/*
 	 * Calculate the number of rows predicted by the optimiser and really passed
@@ -869,7 +1014,7 @@ prediction_walker(PlanState *pstate, void *context)
 			 * possibly quick switch in the future.
 			 */
 #if 0
-			if (tmp_counter == ctx->counter)
+			if (leaf)
 				wntuples += instr->nfiltered1 + instr->nfiltered2 +
 																instr->ntuples2;
 #endif
@@ -889,7 +1034,7 @@ prediction_walker(PlanState *pstate, void *context)
 
 			/* In leaf nodes we should take into account filtered tuples */
 #if 0 /* Mostly for the info and possibly quick switch in the future */
-			if (tmp_counter == ctx->counter)
+			if (leaf)
 				ntuples += (pstate->instrument->nfiltered1 +
 												pstate->instrument->nfiltered2 +
 												pstate->instrument->ntuples2);
@@ -905,7 +1050,7 @@ prediction_walker(PlanState *pstate, void *context)
 
 		/* In leaf nodes we should take into account filtered tuples */
 #if 0 /* Mostly for the info and possibly quick switch in the future */
-		if (tmp_counter == ctx->counter)
+		if (leaf)
 			real_rows += (pstate->instrument->nfiltered1 +
 									pstate->instrument->nfiltered2 +
 									pstate->instrument->ntuples2) / nloops;
@@ -927,22 +1072,33 @@ prediction_walker(PlanState *pstate, void *context)
 	node_error = fabs(log(real_rows / plan_rows));
 	ctx->avg_error += node_error;
 	ctx->rms_error += node_error * node_error;
+	ctx->min_error = Min(ctx->min_error, node_error);
+	ctx->max_error = Max(ctx->max_error, node_error);
+
+	/*
+	 * Time weight: the exclusive time of the node over all its loops.
+	 * plan_error() divides by the sum of the weights, so a node's weight is
+	 * its share of the summed exclusive time of the plan, and the weights of
+	 * a plan sum to 1 whatever its depth, loops or parallelism.
+	 */
 	if (ctx->has_timing)
 	{
-		relative_time = node_time / pstate->instrument->nloops / ctx->totaltime;
-		ctx->twa_error += node_error * relative_time;
+		ctx->twa_error += node_error * excl_time;
+		ctx->sum_time_weight += excl_time;
 	}
-	else
-		relative_time = 0.0;
 
-	/* Don't forget about very rare potential case of zero cost */
-	if (ctx->totalcost > 0.)
-	{
-		double	relative_cost;
-
-		relative_cost = pstate->plan->total_cost / ctx->totalcost;
-		ctx->wca_error += node_error * relative_cost;
-	}
+	/*
+	 * Cost weight: the exclusive planned cost, once per actual loop, so that
+	 * the inner side of a Nested Loop and a SubPlan get the cost of all their
+	 * executions.  Only an approximation: the total cost of a Nested Loop
+	 * already includes the rescans of its inner side, and the cost of a qual
+	 * includes its SubPlans once per evaluation, not once, so such a parent
+	 * keeps a part of its children's cost.  Good enough for a weight, and the
+	 * cost of a Limit or MIN()/MAX() no longer dwarfs its own input.
+	 */
+	cost_weight = nloops * Max(pstate->plan->total_cost - children_cost, 0.);
+	ctx->wca_error += node_error * cost_weight;
+	ctx->sum_cost_weight += cost_weight;
 
 	/*
 	 * Track maximum filtered rows for JOIN nodes.
@@ -951,13 +1107,16 @@ prediction_walker(PlanState *pstate, void *context)
 	 * join strategies or missing indexes.
 	 * Divide by nloops to get per-loop average, as with other metrics.
 	 *
-	 * The factor is weighted by relative_time to prioritize nodes that consume
-	 * significant query execution time. A high ratio of filtered/produced rows
-	 * matters more when the node is expensive. Normalizing by real_rows gives
-	 * us the relative overhead: how many rows we filter per row we produce.
-	 * Thus, jf_factor represents the time-weighted filtering overhead, helping
-	 * identify JOINs where excessive filtering significantly impacts overall
-	 * query performance.
+	 * The factor is weighted by the exclusive time of the node, to prioritize
+	 * nodes that consume significant query execution time.  A high ratio of
+	 * filtered/produced rows matters more when the node is expensive.
+	 * Normalizing by real_rows gives us the relative overhead: how many rows
+	 * we filter per row we produce.  Thus, jf_factor represents the
+	 * time-weighted filtering overhead, helping identify JOINs where
+	 * excessive filtering significantly impacts overall query performance.
+	 *
+	 * Here the maximum of ratio * excl_time is kept: plan_error() divides it
+	 * by the sum of the time weights, which the maximum commutes with.
 	 */
 	if (IsA(pstate->plan, NestLoop) ||
 		IsA(pstate->plan, HashJoin) ||
@@ -972,7 +1131,7 @@ prediction_walker(PlanState *pstate, void *context)
 									 pstate->instrument->nfiltered2) / nloops);
 
 			if (jf_factor > 0.)
-				jf_factor *= relative_time / real_rows;
+				jf_factor *= excl_time / real_rows;
 
 			if (jf_factor > ctx->f_join_filter)
 				ctx->f_join_filter = jf_factor;
@@ -986,26 +1145,94 @@ prediction_walker(PlanState *pstate, void *context)
 	 * suggesting potential for better indexes or more selective predicates.
 	 * Divide by nloops to get per-loop average, as with other metrics.
 	 *
-	 * Similar to jf_factor, we weight by relative_time to emphasize leaf nodes
-	 * where filtering overhead consumes substantial query time. Fetching 1000
-	 * rows but using only 10 is problematic, but only actionable if this node
-	 * takes significant time. Normalizing by real_rows gives the filtering
-	 * ratio (filtered/produced), and multiplying by relative_time yields a
-	 * time-weighted filtering cost. This helps surface scans that would benefit
-	 * most from better indexing or predicate pushdown.
+	 * Similar to jf_factor, we weight by the exclusive time to emphasize leaf
+	 * nodes where filtering overhead consumes substantial query time.
+	 * Fetching 1000 rows but using only 10 is problematic, but only
+	 * actionable if this node takes significant time. Normalizing by
+	 * real_rows gives the filtering ratio (filtered/produced), and the time
+	 * weight yields a time-weighted filtering cost. This helps surface scans
+	 * that would benefit most from better indexing or predicate pushdown.
 	 */
-	if (tmp_counter == ctx->counter && ctx->has_timing)
+	if (leaf && ctx->has_timing)
 	{
 		double	sf_factor = (pstate->instrument->nfiltered1 / nloops);
 
 		if (sf_factor > 0.)
-			sf_factor *= relative_time / real_rows;
+			sf_factor *= excl_time / real_rows;
 
 		if (sf_factor > ctx->f_scan_filter)
 			ctx->f_scan_filter = sf_factor;
 	}
 
 	ctx->nnodes++;
+	return node_time;
+}
+
+/*
+ * prediction_walker
+ *		planstate_tree_walker() callback: walks the subtree, then folds the
+ *		node into the PlanEstimatorContext passed as context.  Always returns
+ *		false, so that the whole tree is visited.
+ *
+ * On return, the node's inclusive time and planned total cost are added to
+ * ctx->subtree_time and ctx->subtree_cost, which the parent reset before
+ * walking its children.  This happens on every path, so that the time of a
+ * node that is skipped never leaks into its parent's exclusive time.
+ */
+static bool
+prediction_walker(PlanState *pstate, void *context)
+{
+	PlanEstimatorContext   *ctx = (PlanEstimatorContext *) context;
+	int						tmp_counter;
+	double					outer_base = ctx->rescan_base;
+	double					rescan_base;
+	double					outer_time = ctx->subtree_time;
+	double					outer_cost = ctx->subtree_cost;
+	double					children_time;
+	double					children_cost;
+	double					node_time;
+
+	/* At first, increment the counter */
+	ctx->counter++;
+
+	tmp_counter = ctx->counter;
+
+	/*
+	 * Before descending: node_parameterised() of the scans below must know
+	 * the parameters this node sets for them.
+	 */
+	collect_fixed_params(pstate, ctx);
+
+	/*
+	 * The root of a correlated SubPlan or InitPlan starts a new repetition
+	 * boundary for f_rescan, its subtree included.  InstrEndLoop() is
+	 * idempotent, so finishing the root's loop before its subtree is fine.
+	 */
+	if (pstate->instrument != NULL &&
+		list_member_ptr(ctx->boundary_roots, pstate))
+	{
+		InstrEndLoop(pstate->instrument);
+		ctx->rescan_base = loops_per_participant(pstate);
+	}
+	rescan_base = ctx->rescan_base;
+	collect_boundaries(pstate, ctx);
+
+	ctx->subtree_time = 0.;
+	ctx->subtree_cost = 0.;
+
+	planstate_tree_walker(pstate, prediction_walker, context);
+
+	children_time = ctx->subtree_time;
+	children_cost = ctx->subtree_cost;
+	ctx->rescan_base = outer_base;
+
+	/* No node was walked below a leaf */
+	node_time = assess_node(pstate, ctx, rescan_base,
+							tmp_counter == ctx->counter,
+							children_time, children_cost);
+
+	ctx->subtree_time = outer_time + node_time;
+	ctx->subtree_cost = outer_cost + pstate->plan->total_cost;
 	return false;
 }
 
@@ -1042,6 +1269,12 @@ plan_error(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 	ctx->rms_error = 0.;
 	ctx->twa_error = 0.;
 	ctx->wca_error = 0.;
+	ctx->subtree_time = 0.;
+	ctx->subtree_cost = 0.;
+	ctx->sum_time_weight = 0.;
+	ctx->sum_cost_weight = 0.;
+	ctx->min_error = DBL_MAX;
+	ctx->max_error = 0.;
 #if PG_VERSION_NUM >= 190000
 	ctx->totaltime = INSTR_TIME_GET_MILLISEC(queryDesc->query_instr->total);
 #else
@@ -1055,7 +1288,6 @@ plan_error(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 	if (ctx->totaltime <= 0.0)
 		return -1.0;
 
-	ctx->totalcost = queryDesc->plannedstmt->planTree->total_cost;
 	ctx->nnodes = 0;
 	ctx->counter = 0;
 	ctx->njoins = 0;
@@ -1119,16 +1351,52 @@ plan_error(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 
 	(void) prediction_walker(pstate, (void *) ctx);
 
-	/* Finally, average on the number of nodes */
+	/*
+	 * Every walked node's inclusive time is subtracted once from its parent,
+	 * or from the evaluator or owner of an InitPlan.  With no clamping, the
+	 * exclusive times would sum to the root's inclusive time exactly; the
+	 * clamps at zero only add to the sum.  A smaller sum means a time was
+	 * subtracted twice.
+	 */
+	Assert(!ctx->has_timing ||
+		   ctx->sum_time_weight >= ctx->subtree_time * (1. - 1e-9) - 1e-9);
+
+	/* The time-weighted filter factors: from ratio * excl_i to ratio * w_i */
+	if (ctx->has_timing)
+	{
+		if (ctx->sum_time_weight > 0.)
+		{
+			ctx->f_join_filter /= ctx->sum_time_weight;
+			ctx->f_scan_filter /= ctx->sum_time_weight;
+		}
+		else
+			ctx->f_join_filter = ctx->f_scan_filter = -1.;
+	}
+
 	if (ctx->nnodes > 0)
 	{
+		/* Plain means over the assessed nodes */
 		ctx->avg_error /= ctx->nnodes;
 		ctx->rms_error = sqrt(ctx->rms_error / ctx->nnodes);
-		if (ctx->has_timing)
-			ctx->twa_error /= ctx->nnodes;
+
+		/* Weighted means: divided by the sum of the weights, not by nnodes */
+		if (ctx->has_timing && ctx->sum_time_weight > 0.)
+			ctx->twa_error /= ctx->sum_time_weight;
 		else
-			ctx->twa_error = -1.;	/* not collected at this effort level */
-		ctx->wca_error /= ctx->nnodes;
+			ctx->twa_error = -1.;	/* not collected, or no time to weigh by */
+
+		if (ctx->sum_cost_weight > 0.)
+			ctx->wca_error /= ctx->sum_cost_weight;
+		else
+			ctx->wca_error = -1.;
+
+		/* A weighted mean stays within the range of what it averages */
+		Assert(ctx->twa_error < 0. ||
+			   (ctx->twa_error >= ctx->min_error * (1. - 1e-9) - 1e-12 &&
+				ctx->twa_error <= ctx->max_error * (1. + 1e-9) + 1e-12));
+		Assert(ctx->wca_error < 0. ||
+			   (ctx->wca_error >= ctx->min_error * (1. - 1e-9) - 1e-12 &&
+				ctx->wca_error <= ctx->max_error * (1. + 1e-9) + 1e-12));
 	}
 	else
 		/* No nodes considered - no estimation can be made. */

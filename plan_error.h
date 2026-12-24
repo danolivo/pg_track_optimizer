@@ -19,11 +19,16 @@
 /*
  * Data structure used for error estimation as well as for statistics gathering.
  *
- * NOTES:
- * 1. Need to consider that cost may be potentially zero. What about totaltime?
- * 2. The wca_error behaves a little differently: normally, it should have a
- * positive value, or -1 if no nodes to be taken into account. Also, it may be
- * in [-1;0) range if total cost is zero.
+ * twa_error and wca_error are weighted means of the node errors, on the same
+ * scale as avg_error.  The weight of a node is its exclusive share:
+ *
+ *   time:  excl_i = max(incl_i - sum of incl_c, 0)       over all loops
+ *   cost:  wc_i   = nloops_i * max(total_cost_i - sum of total_cost_c, 0)
+ *
+ * where c are the direct children of node i, its SubPlans included.  The
+ * time of an InitPlan is taken from the node that evaluated it, see
+ * charge_initplan_time().  Both metrics are -1 when the sum of the weights is
+ * zero: no node to take into account, or no time or cost to weigh by.
  */
 typedef struct PlanEstimatorContext
 {
@@ -43,10 +48,28 @@ typedef struct PlanEstimatorContext
 	bool	has_buffers;
 
 	double	totaltime; /* In msecs */
-	double	totalcost;
 
 	/* Number of nodes assessed */
 	int		nnodes;
+
+	/*
+	 * Exchange area between a node and its parent during the walk: on return
+	 * from the children of a node, the sum of their inclusive times (msecs)
+	 * and of their planned total costs.
+	 */
+	double	subtree_time;
+	double	subtree_cost;
+
+	/*
+	 * Sums of the time and cost weights of the assessed nodes: denominators
+	 * of twa_error, wca_error and the f_*_filter factors.
+	 */
+	double	sum_time_weight;
+	double	sum_cost_weight;
+
+	/* Range of the node errors: a weighted mean must stay inside it */
+	double	min_error;
+	double	max_error;
 
 	/*
 	 * Total number of nodes in the plan. Originally used to detect leaf nodes.
@@ -74,10 +97,13 @@ typedef struct PlanEstimatorContext
 	 */
 	int64	page_accesses;
 
-	/* JOIN filtering statistics */
+	/*
+	 * JOIN and scan filtering factors: the maximum over the join (leaf) nodes
+	 * of filtered/produced rows per loop, weighted by the node's exclusive
+	 * time share.  During the walk they hold the maximum of ratio * excl_i;
+	 * plan_error() divides it by sum_time_weight.
+	 */
 	double	f_join_filter;
-
-	/* Scan node filtering statistics */
 	double	f_scan_filter;
 
 	/*
@@ -147,7 +173,10 @@ typedef struct PlanEstimatorContext
 	 */
 	Bitmapset  *fixed_params;
 
-	/* InitPlans seen so far, as PendingInitPlan.  See charge_initplans(). */
+	/*
+	 * InitPlans seen so far, as PendingInitPlan.  See charge_initplans() and
+	 * charge_initplan_time().
+	 */
 	List	   *initplans;
 
 } PlanEstimatorContext;

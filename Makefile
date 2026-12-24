@@ -12,7 +12,7 @@ EXTVERSION = 0.9.3
 DATA = pg_track_optimizer--$(EXTVERSION).sql
 
 REGRESS = interface join_filtering pg_track_optimizer rstats subplan privileges effort reread rescan \
-	queryid_mask dropdb_cleanup
+	queryid_mask dropdb_cleanup weights
 
 TAP_TESTS = 1
 
