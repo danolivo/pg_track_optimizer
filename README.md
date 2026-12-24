@@ -64,9 +64,20 @@ Queries with high error values are candidates for investigation: missing indexes
 git clone https://github.com/danolivo/pg_track_optimizer.git
 cd pg_track_optimizer
 
-# Build and install (requires PostgreSQL dev packages)
-make USE_PGXS=1
-sudo make USE_PGXS=1 install
+# Build and install (requires PostgreSQL dev packages); pg_config must be in
+# PATH, or pass PG_CONFIG=/path/to/pg_config
+make
+sudo make install
+```
+
+Outside a PostgreSQL source tree the build uses PGXS on its own, so
+`USE_PGXS=1` is optional.  To build in the source tree instead, put the
+repository under `contrib/`.
+
+### Installing from PGXN
+
+```bash
+pgxn install pg_track_optimizer
 ```
 
 ### Loading the Extension
@@ -116,6 +127,81 @@ ALTER DATABASE mydb SET search_path = "$user", public, pgto;
 
 or qualify individual references, e.g. `SELECT * FROM
 pgto.pg_track_optimizer_status;`.
+
+### Upgrading
+
+There are no update scripts between versions yet, so `ALTER EXTENSION
+pg_track_optimizer UPDATE` reports that there is no update path.  An upgrade
+replaces the extension instead, and the tracked statistics start from
+scratch:
+
+1. If the history matters, copy it out first.  The view has no columns of
+   the extension's own types, so a plain table survives `DROP EXTENSION`.
+   The view shows the current database only, so do it in each database.
+   Qualify the view with the schema the installed version lives in, which
+   for 0.9.2 is wherever it was created:
+   ```sql
+   SELECT extnamespace::regnamespace FROM pg_extension
+   WHERE extname = 'pg_track_optimizer';
+   -- say it returns public
+   CREATE TABLE pgto_history AS SELECT * FROM public.pg_track_optimizer;
+   ```
+2. Install the new build: `make install`, or `pgxn install pg_track_optimizer`.
+3. With `shared_preload_libraries`, restart the server: every backend runs
+   the library the postmaster loaded at start.  Otherwise a restart is not
+   required: backends that load the new library get shared memory and files
+   of their own, while sessions that loaded the old one keep it until they
+   reconnect, see [Upgrading without a restart](#upgrading-without-a-restart).
+   A restart is still the simplest way to have every session on the new
+   build.
+4. Recreate the extension in every database that has it:
+   ```sql
+   DROP EXTENSION pg_track_optimizer;
+   CREATE EXTENSION pg_track_optimizer;
+   ```
+   `DROP EXTENSION` refuses to drop objects that your own views or functions
+   depend on: drop those first and recreate them afterwards, or use
+   `CASCADE`, which drops them too.
+5. Grant access again: the grants belonged to the dropped objects.
+
+A new build never reads the statistics files of an old one: their names
+carry the data layout version, and at the first start after the upgrade the
+files of other versions are removed, see
+[Managing Statistics](#managing-statistics).  Skipping step 4 does not go unnoticed either: if the installed SQL
+definitions do not match the library, the functions that return statistics,
+`pg_track_optimizer()` and `pg_track_optimizer_status()`, report an error
+instead of returning data.
+
+#### From 0.9.2 to 0.9.3
+
+- All objects live in the fixed `pgto` schema, and the extension is no
+  longer relocatable.  In 0.9.2 they were created wherever `CREATE EXTENSION`
+  pointed, usually `public`: add `pgto` to `search_path` or qualify the
+  references.
+- Query texts and statistics are readable by superusers only by default;
+  the status view stays open to everyone.  To delegate:
+  ```sql
+  GRANT EXECUTE ON FUNCTION pgto.pg_track_optimizer() TO monitoring;
+  GRANT SELECT ON pgto.pg_track_optimizer TO monitoring;
+  ```
+- View columns: `lf_*` (scan filter factor) is renamed to `sf_*`, and new
+  factors add their own columns, see [Column Descriptions](#column-descriptions).
+- `pg_track_optimizer_status` reports `entries`, `mem_used` and `dsa_size`
+  instead of `entries_left`.
+- `pg_track_optimizer_reset()` clears the calling database only.
+- The casts from `numeric`, `integer` and `double precision` to `rstats` are
+  assignment casts, no longer implicit: as implicit casts they made plain
+  `numeric + integer` ambiguous in every database that had the extension.
+  An expression that relied on the implicit conversion needs an explicit
+  cast now.
+- `hash_mem` bounds the memory really used, query texts included, so the
+  same setting holds fewer entries than in 0.9.2.
+- Statistics are kept per database, each in its own file,
+  `pg_stat_tmp/pg_track_optimizer.<version>.<database oid>.stat`.  The single
+  `pg_track_optimizer.stat` of 0.9.2 is removed at the first start, and its
+  history is not loaded.
+- `shared_preload_libraries` is no longer required, see
+  [Loading the Extension](#loading-the-extension).
 
 ## Configuration
 
@@ -412,7 +498,7 @@ The file name carries the version of the data layout (`format_version` in `pg_tr
 
 The shared memory of the extension is named after the data layout version too. After a package upgrade without a restart, backends that load the new library (`LOAD`, `session_preload_libraries`, the first call of one of its functions) create and use their own shared memory and files, while backends that loaded the old library keep theirs, until the restart. Each build sees only its own statistics; the memory budget is shared. With `shared_preload_libraries` this cannot happen: every backend inherits the library loaded by the postmaster.
 
-> **Note**: Both `pg_track_optimizer_flush()` and `pg_track_optimizer_reset()` require superuser privileges.
+> **Note**: `pg_track_optimizer_flush()` and `pg_track_optimizer_reset()` are revoked from `PUBLIC`, so by default only superusers can run them; `GRANT EXECUTE` delegates them to other roles.
 
 ### Checking Extension Status
 
@@ -569,7 +655,14 @@ To prepare and publish a release to [PGXN](https://pgxn.org/):
    ```bash
    make dist
    ```
-   This runs `git archive` and produces `pg_track_optimizer-X.Y.Z.zip`.
+   This runs `git archive` on `HEAD` and produces
+   `pg_track_optimizer-X.Y.Z.zip`, so run it on the tagged commit.  Check
+   that the archive builds the way the PGXN client builds it, with a plain
+   `make` (no `USE_PGXS`):
+   ```bash
+   d=$(mktemp -d) && unzip -q pg_track_optimizer-X.Y.Z.zip -d "$d" &&
+   make -C "$d/pg_track_optimizer-X.Y.Z"
+   ```
 
 4. **Upload to PGXN**:
    ```bash

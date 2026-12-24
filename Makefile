@@ -18,6 +18,19 @@ TAP_TESTS = 1
 
 EXTRA_CLEAN = $(EXTENSION)-$(EXTVERSION).zip
 
+# Outside a PostgreSQL source tree, build against the installed server.  The
+# PGXN client runs a plain "make PG_CONFIG=...", without USE_PGXS.
+ifndef USE_PGXS
+ifeq ($(wildcard ../../src/Makefile.global),)
+USE_PGXS = 1
+endif
+endif
+
+# The tests refer to the extension's objects without the pgto schema.  Give
+# each test session that search_path, so that "make installcheck" and
+# "pgxn check" work against any server, not only one configured for it.
+installcheck check: export PGOPTIONS := $(PGOPTIONS) -c search_path=pgto,public
+
 ifdef USE_PGXS
 EXTRA_REGRESS_OPTS=--temp-config=$(CURDIR)/pg_track_optimizer.conf
 PG_CONFIG ?= pg_config
