@@ -791,24 +791,29 @@ attached_initplan_cost(Plan *plan)
 
 /*
  * Returns the fraction of its child's full run that the planner expects a
- * Limit node to consume.
+ * Limit node to consume, given the Limit's own fraction.
  *
  * The planner costs a Limit by linear interpolation over the costs of its
  * child, so invert that interpolation from the costs stored in the plan
- * instead of re-estimating the LIMIT and OFFSET values.  For
- * adjust_limit_rows_costs() it gives (offset_rows + count_rows) / input_rows,
- * the OFFSET rows included, which the child produces too; for the MIN/MAX
- * path of create_minmaxagg_plan() it gives 1 / final_rel->rows.  With an
- * OFFSET only, the total cost is not changed and the fraction is 1.
+ * instead of re-estimating the LIMIT and OFFSET values.
+ * adjust_limit_rows_costs() moves the startup cost by the OFFSET rows, which
+ * are read before the first output row whatever the parent takes, and puts
+ * the LIMIT rows into the run cost; create_minmaxagg_plan() interpolates
+ * 1 / final_rel->rows of the run.  So take the share of its own run the Limit
+ * is expected to produce, interpolate its cost like any node's and invert
+ * that cost over its child's: (offset_rows + fraction * count_rows) /
+ * input_rows.  With a fraction of 1 the OFFSET and LIMIT rows are all read;
+ * with an OFFSET only the total cost is not changed and the result is 1.
  */
 static double
-limit_row_fraction(PlanState *pstate)
+limit_row_fraction(PlanState *pstate, double fraction)
 {
 	Plan	   *limit = pstate->plan;
 	Plan	   *child = outerPlan(limit);
 	double		run_cost;
-	double		total_cost = limit->total_cost;
-	double		fraction;
+	double		startup_cost;
+	double		total_cost;
+	double		consumed;
 
 	Assert(IsA(pstate, LimitState) && child != NULL);
 
@@ -816,11 +821,15 @@ limit_row_fraction(PlanState *pstate)
 	if (run_cost <= 0.)
 		return 1.;
 
-	/* The InitPlans charged to a Limit at the top are none of its child's */
-	total_cost -= attached_initplan_cost(limit);
+	/*
+	 * The InitPlans charged to a Limit at the top are none of its child's;
+	 * the charge is added to both costs.
+	 */
+	startup_cost = limit->startup_cost - attached_initplan_cost(limit);
+	total_cost = limit->total_cost - attached_initplan_cost(limit);
 
-	fraction = (total_cost - child->startup_cost) / run_cost;
-	return Min(Max(fraction, 0.), 1.);
+	consumed = startup_cost + fraction * (total_cost - startup_cost);
+	return Min(Max((consumed - child->startup_cost) / run_cost, 0.), 1.);
 }
 
 /*
@@ -919,8 +928,8 @@ child_row_fraction(PlanState *pstate, PlanEstimatorContext *ctx)
 	switch (nodeTag(parent))
 	{
 		case T_LimitState:
-			/* Nested limits multiply */
-			return fraction * limit_row_fraction(parent);
+			/* Nested limits compose, the OFFSET rows of each read in full */
+			return limit_row_fraction(parent, fraction);
 
 		case T_NestLoopState:
 			/*

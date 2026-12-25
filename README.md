@@ -36,7 +36,10 @@ expectation and reports the deviations from it:
 - a `Limit` passes `f = (Limit.total_cost − child.startup_cost) /
   (child.total_cost − child.startup_cost)`, the inverse of the interpolation
   it was costed with: `(OFFSET + LIMIT) / rows` for a `LIMIT`,
-  `1 / rows` for `MIN()`/`MAX()`.  Nested limits multiply;
+  `1 / rows` for `MIN()`/`MAX()`.  Below another early-terminating node the
+  `Limit`'s own cost is interpolated by its fraction first, so the `OFFSET`
+  rows, read before the first output row, are kept in full:
+  `(OFFSET + f × LIMIT) / rows`;
 - a SubPlan or InitPlan starts afresh: `1 / rows` for `EXISTS`, `0.5` for
   `ANY`/`ALL` without a hash table (as `cost_subplan()` assumes), 1 otherwise;
 - the fraction passes through every node but those whose children's work is

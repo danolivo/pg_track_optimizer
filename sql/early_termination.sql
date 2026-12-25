@@ -48,6 +48,9 @@ SELECT count(*) OVER () FROM et LIMIT 1;
 -- An Incremental Sort reads the first group before its first output row
 SELECT a, b FROM eg ORDER BY a, b LIMIT 1;
 
+-- Below another Limit the OFFSET rows are still read in full: 101, not 11
+SELECT count(*) FROM (SELECT * FROM (SELECT b FROM eg OFFSET 100 LIMIT 10) q LIMIT 1) s;
+
 -- A misestimated filter under a Limit: the scan runs to the end, an error
 SELECT count(*) FROM (SELECT x FROM et WHERE x % 2 = 3 LIMIT 10) s;
 
@@ -60,13 +63,16 @@ WHERE query LIKE '%FROM et%' AND query NOT LIKE '%pg_track_optimizer%'
 ORDER BY query COLLATE "C";
 
 /*
- * The startup cost of an Incremental Sort includes sorting the first group,
- * so the scan is expected to produce a little more than the group: a small
- * error, instead of ln(101) for one row expected.
+ * Small errors only.  The startup cost of an Incremental Sort includes
+ * sorting the first group, so the scan is expected to produce a little more
+ * than the group, instead of one row.  The outer Limit over a subquery was
+ * costed over the SubqueryScan removed from the plan, so the inner Limit
+ * expects 2 rows instead of 1; its scan expects 102 rows instead of 11.
  */
-SELECT query, avg_max < 0.5 AS small_error
+SELECT query, avg_avg * evaluated_nodes < 1 AS small_error
 FROM pg_track_optimizer
-WHERE query LIKE '%FROM eg%' AND query NOT LIKE '%pg_track_optimizer%';
+WHERE query LIKE '%FROM eg%' AND query NOT LIKE '%pg_track_optimizer%'
+ORDER BY query COLLATE "C";
 
 DROP TABLE et, eo, eg;
 SELECT pg_track_optimizer_reset() >= 0 AS cleaned;
