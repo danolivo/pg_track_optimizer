@@ -164,6 +164,15 @@ typedef struct PlanEstimatorContext
 	List	   *boundary_roots;
 
 	/*
+	 * The node being walked and the fraction of its full-run rows the planner
+	 * expects it to produce: see child_row_fraction().  Its children derive
+	 * their own fraction from these two; prediction_walker() saves and
+	 * restores them around the descent.  NULL and 1 above the plan root.
+	 */
+	PlanState  *fraction_parent;
+	double		parent_fraction;
+
+	/*
 	 * Parameters seen so far that do not parameterise a scan.  See
 	 * collect_fixed_params().
 	 */

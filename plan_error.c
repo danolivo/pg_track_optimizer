@@ -771,6 +771,141 @@ rescan_node(PlanState *pstate, PlanEstimatorContext *ctx, double base)
 }
 
 /*
+ * Returns the fraction of its child's full run that the planner expects a
+ * Limit node to consume.
+ *
+ * The planner costs a Limit by linear interpolation over the costs of its
+ * child, so invert that interpolation from the costs stored in the plan
+ * instead of re-estimating the LIMIT and OFFSET values.  For
+ * adjust_limit_rows_costs() it gives (offset_rows + count_rows) / input_rows,
+ * the OFFSET rows included, which the child produces too; for the MIN/MAX
+ * path of create_minmaxagg_plan() it gives 1 / final_rel->rows.  With an
+ * OFFSET only, the total cost is not changed and the fraction is 1.
+ */
+static double
+limit_row_fraction(PlanState *pstate)
+{
+	Plan	   *limit = pstate->plan;
+	Plan	   *child = outerPlan(limit);
+	double		run_cost;
+	double		fraction;
+
+	Assert(IsA(pstate, LimitState) && child != NULL);
+
+	run_cost = child->total_cost - child->startup_cost;
+	if (run_cost <= 0.)
+		return 1.;
+
+	fraction = (limit->total_cost - child->startup_cost) / run_cost;
+	return Min(Max(fraction, 0.), 1.);
+}
+
+/*
+ * Returns the fraction of its full-run rows the planner expects the root of a
+ * SubPlan or InitPlan to produce on each call, following cost_subplan().  The
+ * per_call_cost is not inverted: it holds the cost of the testexpr too.
+ */
+static double
+subplan_row_fraction(SubPlanState *sps)
+{
+	SubPlan    *subplan = sps->subplan;
+
+	/* A hash table is filled with the whole result */
+	if (subplan->useHashTable)
+		return 1.;
+
+	switch (subplan->subLinkType)
+	{
+		case EXISTS_SUBLINK:
+			/* The first row answers the question */
+			return 1. / clamp_row_est(sps->planstate->plan->plan_rows);
+		case ANY_SUBLINK:
+		case ALL_SUBLINK:
+			/* cost_subplan() assumes half of the rows on average */
+			return 0.5;
+		default:
+			return 1.;
+	}
+}
+
+/*
+ * Returns the fraction of its full-run rows the planner expects the node to
+ * produce, given its parent and the parent's own fraction in ctx.
+ *
+ * The planner works bottom-up and applies the fraction of rows needed only to
+ * the top path, choosing it by startup + f * (total - startup).  That choice
+ * implicitly assumes that every node of a streaming subtree runs the share f
+ * of its full run; take exactly that expectation.  The descent has the shape
+ * of ExecSetTupleBound(), but it passes a fraction rather than a bound, so it
+ * goes through filters and joins and stops only at the nodes whose children's
+ * work is in their startup cost and doesn't scale with the interpolation.
+ * Such a node gets the fraction for its own output, its children get 1.
+ *
+ * Append is passed through too, although it runs its children one after
+ * another: the planner's model gives each of them the share f, and an error
+ * that model makes is reported as such.
+ */
+static double
+child_row_fraction(PlanState *pstate, PlanEstimatorContext *ctx)
+{
+	PlanState  *parent = ctx->fraction_parent;
+	double		fraction = ctx->parent_fraction;
+
+	/* The plan root runs to the end */
+	if (parent == NULL)
+		return 1.;
+
+	/* SubPlans and InitPlans are called afresh, whatever their parent takes */
+	foreach_node(SubPlanState, sps, parent->initPlan)
+	{
+		if (sps->planstate == pstate)
+			return subplan_row_fraction(sps);
+	}
+	foreach_node(SubPlanState, sps, parent->subPlan)
+	{
+		if (sps->planstate == pstate)
+			return subplan_row_fraction(sps);
+	}
+
+	switch (nodeTag(parent))
+	{
+		case T_LimitState:
+			/* Nested limits multiply */
+			return fraction * limit_row_fraction(parent);
+
+		case T_NestLoopState:
+			/*
+			 * A limit cuts the number of inner loops, not the rows of each:
+			 * real_rows is per loop already.
+			 */
+		case T_HashJoinState:
+			/* The inner side is the Hash, built in full */
+			return pstate == outerPlanState(parent) ? fraction : 1.;
+
+		case T_AggState:
+			return ((Agg *) parent->plan)->aggstrategy == AGG_SORTED ?
+				fraction : 1.;
+
+		case T_SetOpState:
+			return ((SetOp *) parent->plan)->strategy == SETOP_SORTED ?
+				fraction : 1.;
+
+		case T_SortState:
+		case T_HashState:
+		case T_RecursiveUnionState:
+		case T_BitmapHeapScanState:
+		case T_BitmapAndState:
+		case T_BitmapOrState:
+		case T_ModifyTableState:
+		case T_CustomScanState:
+			return 1.;
+
+		default:
+			return fraction;
+	}
+}
+
+/*
  * prediction_walker
  *		planstate_tree_walker() callback: walks the subtree, then folds the
  *		node into the PlanEstimatorContext passed as context.  Always returns
@@ -796,6 +931,9 @@ prediction_walker(PlanState *pstate, void *context)
 	double					children_cost;
 	double					outer_base = ctx->rescan_base;
 	double					rescan_base;
+	PlanState			   *outer_fraction_parent = ctx->fraction_parent;
+	double					outer_parent_fraction = ctx->parent_fraction;
+	double					row_fraction;
 
 	/* At first, increment the counter */
 	ctx->counter++;
@@ -822,12 +960,20 @@ prediction_walker(PlanState *pstate, void *context)
 	rescan_base = ctx->rescan_base;
 	collect_boundaries(pstate, ctx);
 
+	/* The share of its full run the planner expects the node to produce */
+	row_fraction = child_row_fraction(pstate, ctx);
+	Assert(row_fraction >= 0. && row_fraction <= 1.);
+
 	/*
 	 * Collect the inclusive time and cost of the children: everything
 	 * planstate_tree_walker() visits, InitPlans and SubPlans included.
 	 */
 	ctx->subtree_time = ctx->subtree_cost = 0.;
+	ctx->fraction_parent = pstate;
+	ctx->parent_fraction = row_fraction;
 	planstate_tree_walker(pstate, prediction_walker, context);
+	ctx->fraction_parent = outer_fraction_parent;
+	ctx->parent_fraction = outer_parent_fraction;
 	children_time = ctx->subtree_time;
 	children_cost = ctx->subtree_cost;
 
@@ -956,9 +1102,14 @@ prediction_walker(PlanState *pstate, void *context)
 	 * that, timing noise, and the Gather case, where the instrumentation of
 	 * a parallel-aware child sums all the processes and may exceed the wall
 	 * clock time (and the per-process cost) of its parent.
+	 *
+	 * Below an early-terminating node the planner expects only the share
+	 * row_fraction of the run: interpolate the cost the way it costs a Limit,
+	 * so that the child of a Limit doesn't keep the weight of a full run.
 	 */
 	Assert(pstate->plan->total_cost >= 0.);
-	node_cost = nloops * pstate->plan->total_cost;
+	node_cost = nloops * (pstate->plan->startup_cost + row_fraction *
+						  (pstate->plan->total_cost - pstate->plan->startup_cost));
 	excl_time = Max(node_time - children_time, 0.);
 	excl_cost = Max(node_cost - children_cost, 0.);
 	/* The node's inclusive values replace those of its children */
@@ -1132,7 +1283,11 @@ prediction_walker(PlanState *pstate, void *context)
 #endif
 	}
 
-	plan_rows = clamp_row_est(plan_rows);
+	/*
+	 * plan_rows is the estimate of a full run; an early-terminating ancestor
+	 * takes only its share of it, see child_row_fraction().
+	 */
+	plan_rows = clamp_row_est(plan_rows * row_fraction);
 
 	/*
 	 * For parameterised subplans it is typical when real_rows less than 1.
@@ -1265,6 +1420,9 @@ plan_error(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 	ctx->f_rescan = -1.;
 	ctx->rescan_base = 1.;
 	ctx->boundary_roots = NIL;
+
+	ctx->fraction_parent = NULL;
+	ctx->parent_fraction = 1.;
 
 	ctx->avg_error = 0.;
 	ctx->rms_error = 0.;

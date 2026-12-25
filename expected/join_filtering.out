@@ -150,7 +150,7 @@ ORDER BY err,en,pn;
  err  | jf_max | sf_max | en | pn | nex 
 ------+--------+--------+----+----+-----
  0.00 |      0 |      0 |  4 |  4 |   1
- 2.30 |      0 |      0 |  5 |  5 |   1
+ 0.46 |      0 |      0 |  5 |  5 |   1
 (2 rows)
 
 CREATE INDEX join_outer_id_idx ON join_outer (id);
@@ -181,7 +181,7 @@ ORDER BY err,en,pn;
  err  | jf_max | sf_max | en | pn | nex 
 ------+--------+--------+----+----+-----
  0.29 |      0 |      0 |  4 |  4 |   2
- 2.30 |      0 |      0 |  5 |  5 |   1
+ 0.46 |      0 |      0 |  5 |  5 |   1
 (2 rows)
 
 DROP INDEX join_outer_id_idx;
