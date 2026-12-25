@@ -771,6 +771,25 @@ rescan_node(PlanState *pstate, PlanEstimatorContext *ctx, double base)
 }
 
 /*
+ * Returns the cost that the planner charged to the node for the InitPlans
+ * attached to it.  SS_charge_for_initplans() adds the cost of a query level's
+ * InitPlans to the startup and total costs of its top plan node after that
+ * node has been costed, and SS_attach_initplans() attaches them to the same
+ * node, so the costs of the node and its child don't agree by this amount.
+ * Computed as SS_compute_initplan_cost() does.
+ */
+static double
+attached_initplan_cost(Plan *plan)
+{
+	double		cost = 0.;
+
+	foreach_node(SubPlan, initsubplan, plan->initPlan)
+		cost += initsubplan->startup_cost + initsubplan->per_call_cost;
+
+	return cost;
+}
+
+/*
  * Returns the fraction of its child's full run that the planner expects a
  * Limit node to consume.
  *
@@ -797,15 +816,8 @@ limit_row_fraction(PlanState *pstate)
 	if (run_cost <= 0.)
 		return 1.;
 
-	/*
-	 * SS_charge_for_initplans() adds the cost of the query level's InitPlans
-	 * to the top plan node after the Limit has been costed, and
-	 * SS_attach_initplans() attaches them to the same node.  Take the charge
-	 * of the ones attached to the Limit back out, as SS_compute_initplan_cost()
-	 * computes it.
-	 */
-	foreach_node(SubPlan, initsubplan, limit->initPlan)
-		total_cost -= initsubplan->startup_cost + initsubplan->per_call_cost;
+	/* The InitPlans charged to a Limit at the top are none of its child's */
+	total_cost -= attached_initplan_cost(limit);
 
 	fraction = (total_cost - child->startup_cost) / run_cost;
 	return Min(Max(fraction, 0.), 1.);
@@ -831,7 +843,9 @@ startup_share(Plan *plan)
 	if (run_cost <= 0.)
 		return 1.;
 
-	share = (plan->startup_cost - child->startup_cost) / run_cost;
+	/* As for a Limit: an attached InitPlan's charge is not the child's input */
+	share = (plan->startup_cost - attached_initplan_cost(plan) -
+			 child->startup_cost) / run_cost;
 	return Min(Max(share, 0.), 1.);
 }
 
