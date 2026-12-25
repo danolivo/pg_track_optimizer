@@ -56,9 +56,9 @@ WHERE query LIKE 'SELECT %FROM wm_test%'
 ORDER BY query COLLATE "C";
                         query                        | plan_nodes | has_error | twa_is_avg | wca_is_avg | twa_bounded | wca_bounded 
 -----------------------------------------------------+------------+-----------+------------+------------+-------------+-------------
- SELECT min(x) FROM wm_test;                         |          3 | t         |            |            | t           | t
+ SELECT min(x) FROM wm_test;                         |          3 | f         |            |            | t           | t
  SELECT x FROM wm_test WHERE x % 10 = 0 AND x <= 20; |          1 | t         | t          | t          | t           | t
- SELECT x FROM wm_test WHERE x % 10 = 0 LIMIT 1;     |          2 | t         |            |            | t           | t
+ SELECT x FROM wm_test WHERE x % 10 = 0 LIMIT 1;     |          2 | f         |            |            | t           | t
 (3 rows)
 
 DROP TABLE wm_test;

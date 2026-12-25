@@ -1,0 +1,98 @@
+/*
+ * Below an early-terminating node the planner expects only a share of a
+ * node's full run, see #77 and child_row_fraction().  Every estimate below is
+ * exact for the rows the planner expected, so the queries must show no error;
+ * only the one with a misestimated filter must keep it.
+ */
+CREATE EXTENSION pg_track_optimizer;
+SELECT pg_track_optimizer_reset() >= 0 AS cleaned;
+ cleaned 
+---------
+ t
+(1 row)
+
+SET pg_track_optimizer.mode = 'forced';
+SET max_parallel_workers_per_gather = 0;
+CREATE TABLE et (x integer, y integer) WITH (autovacuum_enabled = off);
+INSERT INTO et (x, y) SELECT g, (g * 7919) % 10000 FROM generate_series(1, 10000) g;
+CREATE INDEX et_x_idx ON et (x);
+CREATE TABLE eo (id integer) WITH (autovacuum_enabled = off);
+INSERT INTO eo (id) SELECT g FROM generate_series(1, 10) g;
+VACUUM ANALYZE et, eo;
+-- MIN() over an index: a Limit in an InitPlan
+SELECT min(x) FROM et;
+ min 
+-----
+   1
+(1 row)
+
+-- A Limit over a Seq Scan
+SELECT x FROM et LIMIT 1;
+ x 
+---
+ 1
+(1 row)
+
+-- With an OFFSET the child produces OFFSET + LIMIT rows
+SELECT count(*) FROM (SELECT x FROM et OFFSET 100 LIMIT 10) s;
+ count 
+-------
+    10
+(1 row)
+
+-- A Sort gets the fraction, the Seq Scan below it runs to the end
+SELECT count(*) FROM (SELECT y FROM et ORDER BY y LIMIT 5) s;
+ count 
+-------
+     5
+(1 row)
+
+-- A Limit on the inner side of a Nested Loop: the fraction is per loop
+SELECT count(*) FROM eo, LATERAL (SELECT x FROM et WHERE et.x > eo.id LIMIT 1) s;
+ count 
+-------
+    10
+(1 row)
+
+-- An EXISTS SubPlan stops at the first row of each call
+SELECT count(*) FILTER (WHERE e)
+FROM (SELECT EXISTS (SELECT 1 FROM et WHERE et.x > eo.id) AS e FROM eo) s;
+ count 
+-------
+    10
+(1 row)
+
+-- A misestimated filter under a Limit: the scan runs to the end, an error
+SELECT count(*) FROM (SELECT x FROM et WHERE x % 2 = 3 LIMIT 10) s;
+ count 
+-------
+     0
+(1 row)
+
+SELECT query, evaluated_nodes,
+  avg_avg = 0 AS no_error,
+  twa_cnt = nexecs AND wca_cnt = nexecs AS collected,
+  twa_avg = 0 AND wca_avg = 0 AS no_weighted_error
+FROM pg_track_optimizer
+WHERE query LIKE '%FROM et%' AND query NOT LIKE '%pg_track_optimizer%'
+ORDER BY query COLLATE "C";
+                                       query                                       | evaluated_nodes | no_error | collected | no_weighted_error 
+-----------------------------------------------------------------------------------+-----------------+----------+-----------+-------------------
+ SELECT count(*) FILTER (WHERE e)                                                 +|               3 | t        | t         | t
+ FROM (SELECT EXISTS (SELECT 1 FROM et WHERE et.x > eo.id) AS e FROM eo) s;        |                 |          |           | 
+ SELECT count(*) FROM (SELECT x FROM et OFFSET 100 LIMIT 10) s;                    |               3 | t        | t         | t
+ SELECT count(*) FROM (SELECT x FROM et WHERE x % 2 = 3 LIMIT 10) s;               |               3 | f        | t         | f
+ SELECT count(*) FROM (SELECT y FROM et ORDER BY y LIMIT 5) s;                     |               4 | t        | t         | t
+ SELECT count(*) FROM eo, LATERAL (SELECT x FROM et WHERE et.x > eo.id LIMIT 1) s; |               5 | t        | t         | t
+ SELECT min(x) FROM et;                                                            |               3 | t        | t         | t
+ SELECT x FROM et LIMIT 1;                                                         |               2 | t        | t         | t
+(7 rows)
+
+DROP TABLE et, eo;
+SELECT pg_track_optimizer_reset() >= 0 AS cleaned;
+ cleaned 
+---------
+ t
+(1 row)
+
+DROP EXTENSION pg_track_optimizer;

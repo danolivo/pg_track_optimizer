@@ -26,6 +26,47 @@ For each plan node, it calculates the relative error using logarithmic scale:
 error = |log(actual_rows / estimated_rows)|
 ```
 
+`estimated_rows` is the planner's estimate for a full run of the node.  Below
+an early-terminating node (`LIMIT`, `MIN()`/`MAX()`, an `EXISTS` subquery) the
+node is stopped before the end, so the estimate is scaled by the share of its
+run the planner expected.  The planner works bottom-up and chooses the top
+path by `startup + f × (total − startup)`, which assumes that every node of a
+streaming subtree runs the share `f`; the extension takes exactly that
+expectation and reports the deviations from it:
+- a `Limit` passes `f = (Limit.total_cost − child.startup_cost) /
+  (child.total_cost − child.startup_cost)`, the inverse of the interpolation
+  it was costed with: `(OFFSET + LIMIT) / rows` for a `LIMIT`,
+  `1 / rows` for `MIN()`/`MAX()`.  Nested limits multiply;
+- a SubPlan or InitPlan starts afresh: `1 / rows` for `EXISTS`, `0.5` for
+  `ANY`/`ALL` without a hash table (as `cost_subplan()` assumes), 1 otherwise;
+- the fraction passes through every node but those whose children's work is
+  in their startup cost: a `Sort`, `Hash`, hashed or plain `Agg`, hashed
+  `SetOp`, `RecursiveUnion`, bitmap heap scan, `ModifyTable` or custom scan
+  gets it for its own output and gives 1 to its children.  The inner side of a
+  Nested Loop and of a Hash Join gets 1: a limit cuts the number of loops, not
+  the rows of each.
+
+The cost weight of `wca_error` below uses the same interpolation.
+
+Known deviations, which the extension reports as errors because the
+planner's model makes them:
+- an `Append` runs its children one after another, yet the model gives each of
+  them the share `f`, so the first children of an `Append` under a `LIMIT`
+  show an error;
+- the row error cannot see a violation of the uniformity assumption itself: a
+  node under a `LIMIT` returns exactly the rows asked for even if it read far
+  more input than planned to find them.
+- the costs stored in the plan may belong to a tree that is no longer there:
+  a `Limit` over a subquery is costed over a `SubqueryScan`, which adds
+  `cpu_tuple_cost` per row, and the trivial `SubqueryScan` is removed from
+  the final plan.  The fraction inverted over the remaining child is then a
+  little too large, e.g. 5 rows expected instead of 3.
+
+Outside of a `LIMIT` the planner does not interpolate, so these keep their
+full-run estimate: the inner side of a semi or anti join that stops at the
+first match on each loop, a `Merge Join` that stops reading one input early,
+and a `WITH` query that its CTE Scans read only partially.
+
 Four error metrics are computed (all as rstats cumulative types tracking running statistics across executions):
 - **avg_error**: Simple average across all plan nodes
 - **rms_error**: Root Mean Square (RMS) - emphasises large errors
@@ -45,8 +86,10 @@ share without its children:
   whatever no evaluator takes stays with the node the InitPlan is attached
   to;
 - cost: the planner's `total_cost` scaled by the actual number of loops, minus
-  the same value of its children.  A `Limit` or `MIN()`/`MAX()` over an
-  expensive scan gets almost no weight itself, and the scan gets its own cost.
+  the same value of its children.  Below an early-terminating node the cost is
+  interpolated by the fraction described above, so a `Limit` or
+  `MIN()`/`MAX()` gets almost no weight itself, and the scan below it gets the
+  cost of the share the planner expected it to run.
 
 Both are clamped at zero: a parallel-aware child sums the time of all the
 processes and may exceed its `Gather`, and a planned cost is only an
@@ -532,7 +575,7 @@ SELECT * FROM pg_track_optimizer_status;
 ```
   mode  | entries | mem_used | dsa_size | is_synced | format_version
 --------+---------+----------+----------+-----------+----------------
- normal |     412 |   671744 |  1048576 | f         |       20261226
+ normal |     412 |   671744 |  1048576 | f         |       20261227
 ```
 
 | Column | Type | Description |
