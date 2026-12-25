@@ -44,7 +44,13 @@ expectation and reports the deviations from it:
   `SetOp`, `RecursiveUnion`, bitmap heap scan, `ModifyTable` or custom scan
   gets it for its own output and gives 1 to its children.  The inner side of a
   Nested Loop and of a Hash Join gets 1: a limit cuts the number of loops, not
-  the rows of each.
+  the rows of each.  A `WindowAgg` and an `Incremental Sort` read some input before their first
+  output row, which the planner puts into their startup cost: the first window
+  frame (all of the input for a frame covering it), the first group.  Their
+  child gets `s + f × (1 − s)`, with `s` the share of its run inside the
+  node's startup cost;
+- the cost of the InitPlans that the planner charges to a `Limit` at the top
+  of the plan is taken out before the inversion.
 
 The cost weight of `wca_error` below uses the same interpolation.
 
@@ -60,7 +66,9 @@ planner's model makes them:
   a `Limit` over a subquery is costed over a `SubqueryScan`, which adds
   `cpu_tuple_cost` per row, and the trivial `SubqueryScan` is removed from
   the final plan.  The fraction inverted over the remaining child is then a
-  little too large, e.g. 5 rows expected instead of 3.
+  little too large, e.g. 5 rows expected instead of 3.  Similarly, the
+  startup cost of an `Incremental Sort` includes sorting the first group, so
+  its child is expected to produce a little more than that group.
 
 Outside of a `LIMIT` the planner does not interpolate, so these keep their
 full-run estimate: the inner side of a semi or anti join that stops at the

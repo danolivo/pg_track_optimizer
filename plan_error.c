@@ -788,6 +788,7 @@ limit_row_fraction(PlanState *pstate)
 	Plan	   *limit = pstate->plan;
 	Plan	   *child = outerPlan(limit);
 	double		run_cost;
+	double		total_cost = limit->total_cost;
 	double		fraction;
 
 	Assert(IsA(pstate, LimitState) && child != NULL);
@@ -796,8 +797,42 @@ limit_row_fraction(PlanState *pstate)
 	if (run_cost <= 0.)
 		return 1.;
 
-	fraction = (limit->total_cost - child->startup_cost) / run_cost;
+	/*
+	 * SS_charge_for_initplans() adds the cost of the query level's InitPlans
+	 * to the top plan node after the Limit has been costed, and
+	 * SS_attach_initplans() attaches them to the same node.  Take the charge
+	 * of the ones attached to the Limit back out, as SS_compute_initplan_cost()
+	 * computes it.
+	 */
+	foreach_node(SubPlan, initsubplan, limit->initPlan)
+		total_cost -= initsubplan->startup_cost + initsubplan->per_call_cost;
+
+	fraction = (total_cost - child->startup_cost) / run_cost;
 	return Min(Max(fraction, 0.), 1.);
+}
+
+/*
+ * Returns the share of its child's run that the planner put into the startup
+ * cost of a single-child node: the input it must consume before its first
+ * output row.  cost_windowagg() charges the rows of the first window frame
+ * this way, cost_incremental_sort() the first group.  The node's own startup
+ * work, e.g. sorting the first group, makes the share a little too large.
+ */
+static double
+startup_share(Plan *plan)
+{
+	Plan	   *child = outerPlan(plan);
+	double		run_cost;
+	double		share;
+
+	Assert(child != NULL);
+
+	run_cost = child->total_cost - child->startup_cost;
+	if (run_cost <= 0.)
+		return 1.;
+
+	share = (plan->startup_cost - child->startup_cost) / run_cost;
+	return Min(Max(share, 0.), 1.);
 }
 
 /*
@@ -889,6 +924,19 @@ child_row_fraction(PlanState *pstate, PlanEstimatorContext *ctx)
 		case T_SetOpState:
 			return ((SetOp *) parent->plan)->strategy == SETOP_SORTED ?
 				fraction : 1.;
+
+		case T_WindowAggState:
+		case T_IncrementalSortState:
+			{
+				/*
+				 * The input consumed before the first output row is read
+				 * whatever the parent takes; the rest proportionally.  For a
+				 * frame covering the whole input it is all of it.
+				 */
+				double		share = startup_share(parent->plan);
+
+				return share + fraction * (1. - share);
+			}
 
 		case T_SortState:
 		case T_HashState:
