@@ -1249,7 +1249,8 @@ store_data(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 		 */
 		PGTO_INJECTION_POINT("pg_track_optimizer-query-text-alloc");
 
-		Assert(querylen >= 0);
+		/* querylen is unsigned: compare against the sentinel, not zero */
+		Assert(querylen != (size_t) -2);
 		query_ptr = dsa_allocate0(area, querylen + 1);
 		Assert(DsaPointerIsValid(query_ptr));
 		strptr = (char *) dsa_get_address(area, query_ptr);
