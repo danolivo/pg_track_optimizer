@@ -16,175 +16,104 @@
 #ifndef PLAN_ERROR_H
 #define PLAN_ERROR_H
 
-#include "executor/executor.h"
-#include "nodes/nodeFuncs.h"
+#include "executor/execdesc.h"
 
 /*
- * Data structure used for error estimation as well as for statistics gathering.
- *
- * NOTES:
- * twa_error and wca_error are weighted means of the node errors: each is
- * Sum(e_i * w_i) / Sum(w_i) over the assessed nodes, so it lies between the
- * smallest and the largest node error, whatever the plan size.  The weights
- * are exclusive: the node's own time (or cost) without its children.  The
- * time of an InitPlan is taken from the node that evaluated it, not from the
- * node it is attached to: see charge_initplan_time().  A metric is -1 if no
- * nodes were assessed or all its weights are zero.
+ * The per-execution metrics that the extension accumulates, in the order of
+ * the columns of the pg_track_optimizer() function.  Adding a metric takes an
+ * entry here, its computation in plan_error.c and its column in the SQL
+ * script.
  */
-typedef struct PlanEstimatorContext
+typedef enum PgtoMetric
 {
+	/* Mean and root mean square of the node errors |ln(actual / planned)| */
+	PGTO_AVG_ERROR,
+	PGTO_RMS_ERROR,
+
 	/*
-	 * Whether per-node timing (INSTRUMENT_TIMER) was collected for this
-	 * execution.  Without it, the time-weighted metrics (twa_error and the
-	 * f_* factors) are reported as -1 and skipped by the accumulator.
-	 * Query-level totaltime is always available regardless.
+	 * Weighted means of the node errors: Sum(e_i * w_i) / Sum(w_i) over the
+	 * assessed nodes, so each lies between the smallest and the largest node
+	 * error, whatever the plan size.  The weights are exclusive: the node's
+	 * own time (TWA, needs per-node timing) or planned cost scaled by the
+	 * actual loops (WCA), without its children.  The time of an InitPlan is
+	 * taken from the node that evaluated it, not from the node it is
+	 * attached to.
 	 */
-	bool	has_timing;
+	PGTO_TWA_ERROR,
+	PGTO_WCA_ERROR,
+
+	/* Shared and local hits + reads, plus temp blocks read */
+	PGTO_BLKS_ACCESSED,
+
+	/* Temp blocks written: sorts and hashes spilling to disk */
+	PGTO_TEMP_BLKS,
+
+	/* Execution time, msecs */
+	PGTO_EXEC_TIME,
 
 	/*
-	 * Whether per-node buffer usage (INSTRUMENT_BUFFERS) was collected for
-	 * this execution.  Only effort = full (or EXPLAIN (ANALYZE, BUFFERS))
-	 * provides it; without it f_reread and f_rescan are reported as -1.
+	 * Filter factors, needing per-node timing: the maximum over the JOIN
+	 * nodes, or over the leaf nodes, of filtered / produced rows per loop
+	 * times the node's share of the exclusive time.
 	 */
-	bool	has_buffers;
-
-	double	totaltime; /* In msecs */
+	PGTO_JOIN_FILTER,
+	PGTO_SCAN_FILTER,
 
 	/*
-	 * Inclusive time (msecs, over all loops) and inclusive cost (total_cost
-	 * scaled by the actual loops) of the subtrees visited so far below the
-	 * current node: prediction_walker() subtracts them from the node's own
-	 * inclusive values to get its exclusive weights.
+	 * Worst SubPlan factor, needing per-node timing: the maximum over the
+	 * SubPlans of (nloops / ln(nloops + 1)) * (subplan time / query time).
+	 * The damping reflects that converting 10K loops to one is not ten times
+	 * more valuable than converting 1K.  Comparable across queries: the
+	 * highest values are the best candidates for a JOIN rewrite.
 	 */
-	double	subtree_time;
-	double	subtree_cost;
-
-	/* Sums of the exclusive time and cost weights of the assessed nodes */
-	double	twa_weight;
-	double	wca_weight;
-
-#ifdef USE_ASSERT_CHECKING
-	/* Range of the node errors: a weighted mean must stay within it */
-	double	min_error;
-	double	max_error;
-#endif
-
-	/* Number of nodes assessed */
-	int		nnodes;
-
-	/* Total number of nodes in the plan */
-	int 	counter;
-
-	/* Number of JOIN nodes (NestLoop, HashJoin, MergeJoin) in the plan */
-	int		njoins;
-
-	/* Different types of planning error may be placed here */
-	double	avg_error;
-	double	rms_error;
-	double	twa_error;
-	double	wca_error;
-
-	/* Buffer usage statistics for this query execution */
-	int64	blks_accessed;	/* Shared and local hits + reads, plus temp blocks read */
-	int64	temp_blks;		/* Temp blocks written - indicates work_mem issues */
+	PGTO_WORST_SPLAN,
 
 	/*
-	 * Relation page accesses of the whole query: shared and local, hits and
-	 * reads.  Unlike blks_accessed it excludes temp blocks, which are not
-	 * pages of any relation.  Denominator of f_reread and f_rescan.
-	 */
-	int64	page_accesses;
-
-	/* JOIN filtering statistics */
-	double	f_join_filter;
-
-	/* Scan node filtering statistics */
-	double	f_scan_filter;
-
-	/*
-	 * Identify and track SubPlans.
-	 *
-	 * SubPlans are correlated subqueries that execute within plan nodes.
-	 * They're not regular child nodes in the plan tree - instead they're
-	 * referenced from expression nodes (quals, targetlists, etc).
-	 *
-	 * Each SubPlan executes multiple times (once per outer row). We track
-	 * a dimensionless factor that indicates optimization potential:
-	 *   sp_factor = (nloops / log(nloops + 1)) * (subplan_time / query_time)
-	 *
-	 * This factor can be compared across different queries to identify the
-	 * most promising optimization candidates (highest values = best targets
-	 * for JOIN conversion).
-	 */
-	double	f_worst_splan;
-
-	/*
-	 * Parameterised scan factor.
-	 *
-	 * For a parameterised scan (see node_parameterised()), A is its page
-	 * accesses over all loops, without the SubPlans and InitPlans it
-	 * evaluated (see charge_initplans()), and P is the relpages of its heap,
+	 * Parameterised scan factor, needing per-node buffer usage.  For a
+	 * parameterised scan, A is its page accesses over all loops, without the
+	 * SubPlans and InitPlans it evaluated, and P is the relpages of its heap,
 	 * i.e. one full scan of the table:
 	 *   k = A / P         - full scans the parameterised access cost
 	 *   s = A / A_query   - the node's share of the query's page accesses
 	 *   f_reread = max over parameterised scans of k * s
-	 * Do not bound it: a very bad query must stand out at once.
-	 *
-	 * -1 (not collected) without per-node buffer usage or without a
-	 * parameterised scan of a table with known relpages.
+	 * Unbounded on purpose: a very bad query must stand out at once.  No
+	 * sample without a parameterised scan of a table with known relpages.
 	 */
-	double	f_reread;
+	PGTO_REREAD,
 
 	/*
-	 * Non-parameterised rescan factor.
-	 *
-	 * For a non-parameterised scan, A is its page accesses over all loops,
+	 * Non-parameterised rescan factor, needing per-node buffer usage.  For a
+	 * non-parameterised scan, A is its page accesses over all loops,
 	 * SubPlans and InitPlans it evaluated included, and n is the number of
-	 * its passes per execution of its repetition boundary (see
-	 * rescan_node()); each pass reads the same pages:
+	 * its passes per execution of its repetition boundary; each pass reads
+	 * the same pages:
 	 *   g(n) = n / ln(n + 1)          - the loop factor of f_worst_splan
 	 *   s = A / A_query               - the node's share of the query
 	 *   f_rescan = max over such scans with n > 1 of g(n) * s
-	 * Do not bound it, as f_reread.
-	 *
-	 * -1 (not collected) without per-node buffer usage or without such a
-	 * scan.
+	 * Unbounded, as f_reread.  No sample without such a scan.
 	 */
-	double	f_rescan;
+	PGTO_RESCAN,
 
+	/* Number of JOIN nodes (NestLoop, HashJoin, MergeJoin) */
+	PGTO_NJOINS,
+
+	PGTO_NMETRICS
+} PgtoMetric;
+
+/* What plan_error() found out about one execution */
+typedef struct PlanErrorResult
+{
 	/*
-	 * Loops per participant of the root of the nearest enclosing correlated
-	 * SubPlan or InitPlan of the node being walked, 1 outside of them.  The
-	 * repetitions it causes are parameterised: f_rescan leaves them out.
+	 * Value of every metric; -1 if this execution gives it no sample: not
+	 * collected at the instrumentation the query had, or nothing in the plan
+	 * to measure.  Every value is >= 0 otherwise.
 	 */
-	double	rescan_base;
+	double		metric[PGTO_NMETRICS];
 
-	/* Roots of the correlated SubPlans and InitPlans seen so far */
-	List	   *boundary_roots;
+	int			evaluated_nodes;	/* nodes assessed */
+	int			plan_nodes;			/* nodes in the plan */
+} PlanErrorResult;
 
-	/*
-	 * The node being walked and the fraction of its full-run rows the planner
-	 * expects it to produce: see child_row_fraction().  Its children derive
-	 * their own fraction from these two; prediction_walker() saves and
-	 * restores them around the descent.  NULL and 1 above the plan root.
-	 */
-	PlanState  *fraction_parent;
-	double		parent_fraction;
+extern void plan_error(QueryDesc *queryDesc, PlanErrorResult *result);
 
-	/*
-	 * Parameters seen so far that do not parameterise a scan.  See
-	 * collect_fixed_params().
-	 */
-	Bitmapset  *fixed_params;
-
-	/*
-	 * InitPlans seen so far, as PendingInitPlan.  See charge_initplans() and
-	 * charge_initplan_time().
-	 */
-	List	   *initplans;
-
-} PlanEstimatorContext;
-
-extern double plan_error(QueryDesc *queryDesc, PlanEstimatorContext *ctx);
-
-#endif /* PLAN_ERROR_H */
+#endif							/* PLAN_ERROR_H */

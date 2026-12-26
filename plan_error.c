@@ -18,6 +18,7 @@
 
 #include <math.h>
 
+#include "executor/executor.h"
 #include "executor/instrument.h"
 #include "nodes/execnodes.h"
 #include "nodes/nodeFuncs.h"
@@ -26,6 +27,105 @@
 
 #include "pgto_compat.h"
 #include "plan_error.h"
+
+/*
+ * State of the walk over the plan tree of one execution.  plan_error() turns
+ * it into a PlanErrorResult.
+ */
+typedef struct PlanEstimatorContext
+{
+	/*
+	 * Whether per-node timing (INSTRUMENT_TIMER) was collected for this
+	 * execution.  Without it, the time-weighted metrics (twa_error and the
+	 * filter and SubPlan factors) give no sample.  The query-level time is
+	 * always available regardless.
+	 */
+	bool		has_timing;
+
+	/*
+	 * Whether per-node buffer usage (INSTRUMENT_BUFFERS) was collected for
+	 * this execution.  Only effort = full (or EXPLAIN (ANALYZE, BUFFERS))
+	 * provides it; without it f_reread and f_rescan give no sample.
+	 */
+	bool		has_buffers;
+
+	double		totaltime;		/* In msecs */
+
+	/*
+	 * Relation page accesses of the whole query: shared and local, hits and
+	 * reads.  The denominator of f_reread and f_rescan.
+	 */
+	int64		page_accesses;
+
+	/*
+	 * Inclusive time (msecs, over all loops) and inclusive cost (total_cost
+	 * scaled by the actual loops) of the subtrees visited so far below the
+	 * current node: prediction_walker() subtracts them from the node's own
+	 * inclusive values to get its exclusive weights.
+	 */
+	double		subtree_time;
+	double		subtree_cost;
+
+	/* Sums of the exclusive time and cost weights of the assessed nodes */
+	double		twa_weight;
+	double		wca_weight;
+
+#ifdef USE_ASSERT_CHECKING
+	/* Range of the node errors: a weighted mean must stay within it */
+	double		min_error;
+	double		max_error;
+#endif
+
+	int			nnodes;			/* Number of nodes assessed */
+	int			counter;		/* Total number of nodes in the plan */
+	int			njoins;			/* Number of JOIN nodes in the plan */
+
+	/*
+	 * Accumulators of the metrics computed by the walk: sums for the errors,
+	 * running maxima for the factors, see PgtoMetric.  A factor that is not
+	 * collected at this execution's instrumentation stays at -1.
+	 */
+	double		avg_error;
+	double		rms_error;
+	double		twa_error;
+	double		wca_error;
+	double		f_join_filter;
+	double		f_scan_filter;
+	double		f_worst_splan;
+	double		f_reread;
+	double		f_rescan;
+
+	/*
+	 * Loops per participant of the root of the nearest enclosing correlated
+	 * SubPlan or InitPlan of the node being walked, 1 outside of them.  The
+	 * repetitions it causes are parameterised: f_rescan leaves them out.
+	 */
+	double		rescan_base;
+
+	/* Roots of the correlated SubPlans and InitPlans seen so far */
+	List	   *boundary_roots;
+
+	/*
+	 * The node being walked and the fraction of its full-run rows the planner
+	 * expects it to produce: see child_row_fraction().  Its children derive
+	 * their own fraction from these two; prediction_walker() saves and
+	 * restores them around the descent.  NULL and 1 above the plan root.
+	 */
+	PlanState  *fraction_parent;
+	double		parent_fraction;
+
+	/*
+	 * Parameters seen so far that do not parameterise a scan.  See
+	 * collect_fixed_params().
+	 */
+	Bitmapset  *fixed_params;
+
+	/*
+	 * InitPlans seen so far, as PendingInitPlan.  See charge_initplans() and
+	 * charge_initplan_time().
+	 */
+	List	   *initplans;
+} PlanEstimatorContext;
 
 /*
  * An InitPlan seen on the way down the plan tree, waiting for the plan node
@@ -592,8 +692,8 @@ release_initplans(PlanState *pstate, PlanEstimatorContext *ctx)
 
 /*
  * Raises ctx->f_reread to the factor of one executed plan node, if the node
- * is a parameterised scan of a table with known relpages.  See f_reread in
- * plan_error.h.
+ * is a parameterised scan of a table with known relpages.  See PGTO_REREAD
+ * in plan_error.h.
  */
 static void
 reread_node(PlanState *pstate, PlanEstimatorContext *ctx,
@@ -714,7 +814,7 @@ collect_boundaries(PlanState *pstate, PlanEstimatorContext *ctx)
 /*
  * Raises ctx->f_rescan to the factor of one executed plan node, if the node
  * is a non-parameterised heap scan executed more than once per execution of
- * its repetition boundary.  See f_rescan in plan_error.h.
+ * its repetition boundary.  See PGTO_RESCAN in plan_error.h.
  *
  * base is the loops per participant of the root of the nearest enclosing
  * correlated SubPlan or InitPlan, 1 outside of them.  Each call of such a
@@ -1000,6 +1100,179 @@ node_is_leaf(PlanState *pstate)
 }
 
 /*
+ * Raises ctx->f_worst_splan to the factor of the SubPlans that the node
+ * evaluates.  See PGTO_WORST_SPLAN in plan_error.h.  Needs per-node timing.
+ */
+static void
+worst_subplan_factor(PlanState *pstate, PlanEstimatorContext *ctx)
+{
+	Assert(ctx->has_timing && ctx->totaltime > 0.);
+
+	foreach_node(SubPlanState, sps, pstate->subPlan)
+	{
+		PgtoNodeInstr *instr = sps->planstate->instrument;
+		double		loop_factor;
+		double		factor;
+
+		/*
+		 * A SubPlan evaluated below a Gather runs in every participant.
+		 * ExecParallelFinish() folds the workers' loops and time into the
+		 * leader's instrumentation, so the time may exceed the wall clock and
+		 * the factor overstates such a SubPlan.  Accepted: the factor is a
+		 * qualitative ranking, and the case is rare.
+		 */
+		Assert(instr != NULL);
+
+		InstrEndLoop(instr);
+
+		if (instr->nloops <= 0.)
+			continue;
+
+		/* Super-linear but sub-quadratic in the number of loops */
+		loop_factor = instr->nloops / log(instr->nloops + 1.);
+
+		/*
+		 * Inclusive time on purpose, unlike the twa_error weights: the
+		 * factor rates the whole SubPlan, its subtree included, as one
+		 * candidate for rewriting into a JOIN.
+		 */
+		factor = loop_factor * (pgto_instr_total_ms(instr) / ctx->totaltime);
+
+		if (factor > ctx->f_worst_splan)
+			ctx->f_worst_splan = factor;
+	}
+}
+
+/*
+ * Returns the rows per loop that an executed node produced, and sets
+ * *plan_rows to the planner's estimate of the same quantity.
+ *
+ * Filtered tuples are not counted: the planner's estimate is of the rows a
+ * node produces, and the error reflects that prediction only.  The fetching
+ * overhead of filtered tuples is measured by the filter factors instead.
+ *
+ * Below a Gather the planner's estimate is per participant, and the
+ * instrumentation sums all of them: see the parallel branch.
+ */
+static double
+node_actual_rows(PlanState *pstate, double nloops, double *plan_rows)
+{
+	double		real_rows = 0.;
+	double		wnloops = 0.;
+	double		wntuples = 0.;
+	double		divisor;
+	double		leader_contribution;
+
+	if (pstate->worker_instrument == NULL)
+	{
+		*plan_rows = pstate->plan->plan_rows;
+		return pstate->instrument->ntuples / nloops;
+	}
+
+	Assert(pstate->worker_instrument->instrument != NULL);
+
+	/* The same divisor as get_parallel_divisor() in costsize.c */
+	divisor = pstate->worker_instrument->num_workers;
+	if (parallel_leader_participation)
+	{
+		leader_contribution = 1.0 - (0.3 * divisor);
+		if (leader_contribution > 0)
+			divisor += leader_contribution;
+	}
+
+	*plan_rows = pstate->plan->plan_rows * divisor;
+
+	/*
+	 * The node's instrument holds the data aggregated over all the
+	 * participants, worker_instrument the data of each worker.  Rows per loop
+	 * are summed over the participants rather than averaged: imagine a skewed
+	 * case where the workers executed different numbers of loops and
+	 * processed different numbers of tuples.  Let's say:
+	 * Worker 1: nloops = 1, ntuples = 2
+	 * Worker 2: nloops = 10, ntuples = 50
+	 * Using averaged value we have: 52/11 = 4.7
+	 * But actually worker 1 processed 2 tuples per loop and worker 2 - five
+	 * So, they processed 2+5 = 7 tuples per loop.
+	 */
+	for (int i = 0; i < pstate->worker_instrument->num_workers; i++)
+	{
+		PgtoNodeInstr *instr = &pstate->worker_instrument->instrument[i];
+
+		if (instr->nloops <= 0.0)
+		{
+			/*
+			 * A worker may start and process nothing, e.g. if the others
+			 * were quicker to take all the work.  Skip it.
+			 */
+			Assert(instr->ntuples <= 0.);
+			continue;
+		}
+
+		wntuples += instr->ntuples;
+		wnloops += instr->nloops;
+		real_rows += instr->ntuples / instr->nloops;
+	}
+
+	Assert(nloops >= wnloops);
+
+	/* The portion of work done by the leader */
+	if (nloops - wnloops > 0.0)
+	{
+		double		ntuples = pstate->instrument->ntuples;
+
+		Assert(ntuples >= wntuples);
+		real_rows += (ntuples - wntuples) / (nloops - wnloops);
+	}
+
+	return real_rows;
+}
+
+/*
+ * Raises the filter factors to those of an executed node: f_join_filter for
+ * a JOIN, f_scan_filter for a leaf.  Needs per-node timing.
+ *
+ * The ratio of filtered to produced rows per loop matters in proportion to
+ * the node's share of the execution time: fetching 1000 rows to use 10 is a
+ * problem worth acting on only if the node takes significant time.  The share
+ * is excl_time / twa_weight, but the sum is known only after the walk: keep
+ * the maximum of ratio * excl_time, plan_error() divides it.  A maximum
+ * commutes with a positive scale factor.
+ *
+ * For a JOIN, nfiltered1 and nfiltered2 are the rows rejected by the join and
+ * the other quals; a high factor suggests a better join strategy, an index or
+ * a rewrite.  For a leaf, nfiltered1 is the rows fetched and rejected by the
+ * scan's filter; a high factor suggests a better index or predicate.
+ */
+static void
+filter_factors(PlanState *pstate, PlanEstimatorContext *ctx, double nloops,
+			   double excl_time, double real_rows)
+{
+	PgtoNodeInstr *instr = pstate->instrument;
+	double		factor;
+
+	Assert(ctx->has_timing && real_rows > 0.);
+
+	if (IsA(pstate->plan, NestLoop) ||
+		IsA(pstate->plan, HashJoin) ||
+		IsA(pstate->plan, MergeJoin))
+	{
+		factor = (instr->nfiltered1 + instr->nfiltered2) / nloops;
+		if (factor > 0.)
+			factor *= excl_time / real_rows;
+		if (factor > ctx->f_join_filter)
+			ctx->f_join_filter = factor;
+	}
+	else if (node_is_leaf(pstate))
+	{
+		factor = instr->nfiltered1 / nloops;
+		if (factor > 0.)
+			factor *= excl_time / real_rows;
+		if (factor > ctx->f_scan_filter)
+			ctx->f_scan_filter = factor;
+	}
+}
+
+/*
  * prediction_walker
  *		planstate_tree_walker() callback: walks the subtree, then folds the
  *		node into the PlanEstimatorContext passed as context.  Always returns
@@ -1008,25 +1281,24 @@ node_is_leaf(PlanState *pstate)
 static bool
 prediction_walker(PlanState *pstate, void *context)
 {
-	double					plan_rows,
-							real_rows = 0;
-	PlanEstimatorContext   *ctx = (PlanEstimatorContext *) context;
-	double					nloops;
-	double					relative_time;
-	double					node_error;
-	double					node_time; /* Time in msecs. */
-	double					node_cost;
-	double					excl_time;
-	double					excl_cost;
-	double					outer_time = ctx->subtree_time;
-	double					outer_cost = ctx->subtree_cost;
-	double					children_time;
-	double					children_cost;
-	double					outer_base = ctx->rescan_base;
-	double					rescan_base;
-	PlanState			   *outer_fraction_parent = ctx->fraction_parent;
-	double					outer_parent_fraction = ctx->parent_fraction;
-	double					row_fraction;
+	PlanEstimatorContext *ctx = (PlanEstimatorContext *) context;
+	double		plan_rows;
+	double		real_rows;
+	double		nloops;
+	double		node_error;
+	double		node_time;		/* msecs */
+	double		node_cost;
+	double		excl_time;
+	double		excl_cost;
+	double		outer_time = ctx->subtree_time;
+	double		outer_cost = ctx->subtree_cost;
+	double		children_time;
+	double		children_cost;
+	double		outer_base = ctx->rescan_base;
+	double		rescan_base;
+	PlanState  *outer_fraction_parent = ctx->fraction_parent;
+	double		outer_parent_fraction = ctx->parent_fraction;
+	double		row_fraction;
 
 	ctx->counter++;
 
@@ -1079,80 +1351,12 @@ prediction_walker(PlanState *pstate, void *context)
 
 	/* The SubPlan factor is a time ratio: nothing to compute without timing */
 	if (pstate->subPlan != NIL && ctx->has_timing)
-	{
-		/*
-		 * Analyze SubPlans to find the worst cost factor.
-		 *
-		 * SubPlans are correlated subqueries that execute multiple times
-		 * (once per outer row). We calculate a dimensionless factor that
-		 * indicates optimization potential using:
-		 *   sp_factor = (nloops / log(nloops + 1)) * (subplan_time / query_time)
-		 *
-		 * The logarithmic dampening reflects that optimization value doesn't
-		 * grow linearly with loops - converting 10K loops to 1 isn't 10× more
-		 * valuable than converting 1K loops to 1.
-		 */
-		foreach_node(SubPlanState, sps, pstate->subPlan)
-		{
-			PgtoNodeInstr		   *instr = sps->planstate->instrument;
-			double					subplan_time;
-			double					loop_factor;
-			double					cost_factor;
-
-			/*
-			 * A SubPlan evaluated below a Gather runs in every participant.
-			 * ExecParallelFinish() folds the workers' loops and time into the
-			 * leader's instrumentation, so the time may exceed the wall clock
-			 * and the factor overstates such a SubPlan.  Accepted: the factor
-			 * is a qualitative ranking, and the case is rare.
-			 */
-			Assert(instr != NULL);
-
-			InstrEndLoop(instr);
-
-			if (instr->nloops <= 0. || ctx->totaltime <= 0.)
-				continue;
-
-			nloops = instr->nloops;
-			subplan_time = pgto_instr_total_ms(instr);
-			/*
-			 * Inclusive on purpose, unlike the twa_error weights: the
-			 * factor rates the whole SubPlan, its subtree included, as one
-			 * candidate for rewriting into a JOIN.
-			 */
-			relative_time = subplan_time / ctx->totaltime;
-
-			/*
-			 * Calculate logarithmically dampened loop factor.
-			 * This creates super-linear but sub-quadratic growth.
-			 */
-			loop_factor = nloops / log(nloops + 1.);
-
-			/*
-			 * Final factor is dimensionless: loop_factor × time_ratio
-			 * This can be compared across different queries to identify
-			 * the most promising optimization candidates.
-			 */
-			cost_factor = loop_factor * relative_time;
-
-			/*
-			 * Track the maximum (worst) SubPlan cost factor.
-			 * Higher values indicate subplans that consume significant time
-			 * and execute many loops - prime candidates for JOIN conversion.
-			 */
-			if (cost_factor > ctx->f_worst_splan)
-				ctx->f_worst_splan = cost_factor;
-		}
-	}
+		worst_subplan_factor(pstate, ctx);
 
 	if (!pstate->instrument)
 		return false;
 
-	/*
-	 * Finish the node before analysis. And only after that we can touch any
-	 * instrument fields.
-	 */
-
+	/* Finish the node before touching any of its instrument fields */
 	InstrEndLoop(pstate->instrument);
 	nloops = pstate->instrument->nloops;
 	if (ctx->has_timing)
@@ -1237,90 +1441,7 @@ prediction_walker(PlanState *pstate, void *context)
 		 */
 		return false;
 
-	/*
-	 * Calculate the number of rows predicted by the optimiser and really passed
-	 * through the node. This simplistic code becomes a bit tricky in the case
-	 * of parallel workers.
-	 *
-	 * Filtered tuples are not counted: the planner's estimate is of the rows
-	 * a node produces, and the error reflects that prediction only.  The
-	 * fetching overhead of filtered tuples is measured separately, by the
-	 * scan and join filter factors below.
-	 */
-	if (pstate->worker_instrument)
-	{
-		double	wnloops = 0.;
-		double	wntuples = 0.;
-		double	divisor = pstate->worker_instrument->num_workers;
-		double	leader_contribution;
-		int i;
-
-		Assert(pstate->worker_instrument->instrument != NULL);
-
-		/* The same divisor as get_parallel_divisor() in costsize.c */
-		if (parallel_leader_participation)
-		{
-			leader_contribution = 1.0 - (0.3 * divisor);
-			if (leader_contribution > 0)
-				divisor += leader_contribution;
-		}
-
-		plan_rows = pstate->plan->plan_rows * divisor;
-
-		/*
-		 * The node's instrument holds the data aggregated over all the
-		 * participants, worker_instrument the data of each worker.  Rows per
-		 * loop are summed over the participants rather than averaged: imagine
-		 * a skewed case where the workers executed different numbers of loops
-		 * and processed different numbers of tuples.  Let's say:
-		 * Worker 1: nloops = 1, ntuples = 2
-		 * Worker 2: nloops = 10, ntuples = 50
-		 * Using averaged value we have: 52/11 = 4.7
-		 * But actually worker 1 processed 2 tuples per loop and worker 2 - five
-		 * So, they processed 2+5 = 7 tuples per loop.
-		 */
-		for (i = 0; i < pstate->worker_instrument->num_workers; i++)
-		{
-			PgtoNodeInstr *instr = &pstate->worker_instrument->instrument[i];
-
-			if (instr->nloops <= 0.0)
-			{
-				/*
-				 * Worker could start but not to process any tuples just because
-				 * of laziness. Skip such a node.
-				 */
-
-				/*
-				 * In development, check that we live in the space of correct
-				 * assumptions
-				 */
-				Assert(instr->ntuples <= 0.);
-
-				continue;
-			}
-
-			/* NOTE: nloops == 0 are filtered before */
-			wntuples += instr->ntuples;
-			wnloops += instr->nloops;
-			real_rows += instr->ntuples / instr->nloops;
-		}
-
-		Assert(nloops >= wnloops);
-
-		/* Calculate the portion of work done by the main process */
-		if (nloops - wnloops > 0.0)
-		{
-			double	ntuples = pstate->instrument->ntuples;
-
-			Assert(ntuples >= wntuples);
-			real_rows += (ntuples - wntuples) / (nloops - wnloops);
-		}
-	}
-	else
-	{
-		plan_rows = pstate->plan->plan_rows;
-		real_rows = pstate->instrument->ntuples / nloops;
-	}
+	real_rows = node_actual_rows(pstate, nloops, &plan_rows);
 
 	/*
 	 * plan_rows is the estimate of a full run; an early-terminating ancestor
@@ -1335,7 +1456,7 @@ prediction_walker(PlanState *pstate, void *context)
 	 * this subtree costs a lot.
 	 */
 	if (real_rows <= 0.0)
-		real_rows = 1. / pstate->instrument->nloops;
+		real_rows = 1. / nloops;
 
 	/* No overflow: clamp_row_est() keeps plan_rows >= 1 */
 	node_error = fabs(log(real_rows / plan_rows));
@@ -1361,71 +1482,13 @@ prediction_walker(PlanState *pstate, void *context)
 	ctx->wca_error += node_error * excl_cost;
 	ctx->wca_weight += excl_cost;
 
-	/*
-	 * Track maximum filtered rows for JOIN nodes.
-	 * JOIN nodes filter rows that don't match join conditions, and tracking
-	 * the maximum across all JOINs helps identify queries with inefficient
-	 * join strategies or missing indexes.
-	 * Divide by nloops to get per-loop average, as with other metrics.
-	 *
-	 * The factor is weighted by the node's exclusive time share to prioritize
-	 * nodes that consume significant query execution time. A high ratio of
-	 * filtered/produced rows matters more when the node is expensive.
-	 * Normalizing by real_rows gives us the relative overhead: how many rows
-	 * we filter per row we produce. Thus, jf_factor represents the
-	 * time-weighted filtering overhead, helping identify JOINs where excessive
-	 * filtering significantly impacts overall query performance.
-	 *
-	 * The share is excl_time / twa_weight, but the sum is known only after
-	 * the walk: keep the maximum of ratio * excl_time, plan_error() divides
-	 * it.  A maximum commutes with a positive scale factor.
-	 */
 	if (IsA(pstate->plan, NestLoop) ||
 		IsA(pstate->plan, HashJoin) ||
 		IsA(pstate->plan, MergeJoin))
-	{
 		ctx->njoins++;
 
-		/* The factor is time-weighted: meaningless without per-node timing */
-		if (ctx->has_timing)
-		{
-			double jf_factor = ((pstate->instrument->nfiltered1 +
-									 pstate->instrument->nfiltered2) / nloops);
-
-			if (jf_factor > 0.)
-				jf_factor *= excl_time / real_rows;
-
-			if (jf_factor > ctx->f_join_filter)
-				ctx->f_join_filter = jf_factor;
-		}
-	}
-
-	/*
-	 * Track maximum nfiltered1 for leaf nodes.
-	 * Leaf nodes are scan nodes that directly access data sources.
-	 * High nfiltered1 values indicate many rows were fetched but filtered out,
-	 * suggesting potential for better indexes or more selective predicates.
-	 * Divide by nloops to get per-loop average, as with other metrics.
-	 *
-	 * Similar to jf_factor, we weight by the exclusive time share (divided
-	 * out in plan_error() as well) to emphasize leaf nodes
-	 * where filtering overhead consumes substantial query time. Fetching 1000
-	 * rows but using only 10 is problematic, but only actionable if this node
-	 * takes significant time. Normalizing by real_rows gives the filtering
-	 * ratio (filtered/produced), and multiplying by the time share yields a
-	 * time-weighted filtering cost. This helps surface scans that would benefit
-	 * most from better indexing or predicate pushdown.
-	 */
-	if (ctx->has_timing && node_is_leaf(pstate))
-	{
-		double	sf_factor = (pstate->instrument->nfiltered1 / nloops);
-
-		if (sf_factor > 0.)
-			sf_factor *= excl_time / real_rows;
-
-		if (sf_factor > ctx->f_scan_filter)
-			ctx->f_scan_filter = sf_factor;
-	}
+	if (ctx->has_timing)
+		filter_factors(pstate, ctx, nloops, excl_time, real_rows);
 
 	ctx->nnodes++;
 	return false;
@@ -1434,57 +1497,25 @@ prediction_walker(PlanState *pstate, void *context)
 /*
  * Assess planning quality.
  *
- * Compare execution state and the plan. Passing through the each node, compute
- * different types of relative error and save them in the context. Return
- * the estimated error that is proved as helpful in many cases.
+ * Compare execution state and the plan.  Passing through each node, compute
+ * different types of relative error and the planning factors, and return
+ * them in *result.
  */
-double
-plan_error(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
+void
+plan_error(QueryDesc *queryDesc, PlanErrorResult *result)
 {
-	PlanState  *pstate = queryDesc->planstate;
+	PlanEstimatorContext ctx;
+	BufferUsage *qbuf = pgto_query_bufusage(queryDesc);
+
+	memset(&ctx, 0, sizeof(ctx));
 
 	/*
 	 * Per-node timing is only collected at effort >= timing; the query-level
 	 * instrumentation (totaltime, buffer usage) is always present.
 	 */
-	ctx->has_timing = (queryDesc->instrument_options & INSTRUMENT_TIMER) != 0;
-	ctx->has_buffers = (queryDesc->instrument_options & INSTRUMENT_BUFFERS) != 0;
-
-	/* Defined (>= 0) from the first parameterised scan with known relpages */
-	ctx->f_reread = -1.;
-	ctx->fixed_params = NULL;
-	ctx->initplans = NIL;
-
-	/* Defined (>= 0) from the first non-parameterised scan rescanned */
-	ctx->f_rescan = -1.;
-	ctx->rescan_base = 1.;
-	ctx->boundary_roots = NIL;
-
-	ctx->fraction_parent = NULL;
-	ctx->parent_fraction = 1.;
-
-	ctx->avg_error = 0.;
-	ctx->rms_error = 0.;
-	ctx->twa_error = 0.;
-	ctx->wca_error = 0.;
-	ctx->totaltime = pgto_query_total_ms(queryDesc);
-
-	/*
-	 * Guard for development and production cases
-	 */
-	Assert(ctx->totaltime > 0.);
-	if (ctx->totaltime <= 0.0)
-		return -1.0;
-
-	ctx->subtree_time = ctx->subtree_cost = 0.;
-	ctx->twa_weight = ctx->wca_weight = 0.;
-#ifdef USE_ASSERT_CHECKING
-	ctx->min_error = HUGE_VAL;
-	ctx->max_error = 0.;
-#endif
-	ctx->nnodes = 0;
-	ctx->counter = 0;
-	ctx->njoins = 0;
+	ctx.has_timing = (queryDesc->instrument_options & INSTRUMENT_TIMER) != 0;
+	ctx.has_buffers = (queryDesc->instrument_options & INSTRUMENT_BUFFERS) != 0;
+	ctx.totaltime = pgto_query_total_ms(queryDesc);
 
 	/*
 	 * Buffer usage of the whole execution.  Hits and reads count alike: the
@@ -1495,30 +1526,36 @@ plan_error(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 	 * temp_blks: temp blocks written, i.e. sorts and hashes spilling to disk,
 	 * which points at work_mem rather than at an optimisation error.
 	 */
-	{
-		BufferUsage *qbuf = pgto_query_bufusage(queryDesc);
+	ctx.page_accesses = qbuf->shared_blks_hit + qbuf->shared_blks_read +
+		qbuf->local_blks_hit + qbuf->local_blks_read;
 
-		ctx->page_accesses = qbuf->shared_blks_hit + qbuf->shared_blks_read +
-							 qbuf->local_blks_hit + qbuf->local_blks_read;
-		ctx->blks_accessed = ctx->page_accesses + qbuf->temp_blks_read;
-		ctx->temp_blks = qbuf->temp_blks_written;
-	}
+	result->metric[PGTO_BLKS_ACCESSED] =
+		(double) (ctx.page_accesses + qbuf->temp_blks_read);
+	result->metric[PGTO_TEMP_BLKS] = (double) qbuf->temp_blks_written;
+	result->metric[PGTO_EXEC_TIME] = ctx.totaltime;
+
+	/* The caller has checked that the query ran */
+	Assert(ctx.totaltime > 0.);
 
 	/*
-	 * Initialize the time-weighted factors: to their running maxima when
-	 * per-node timing is available, to the -1 'not collected' sentinel
-	 * otherwise so that store_data() skips them.
+	 * The factors start at their running maxima when the instrumentation
+	 * they need is there, at the -1 'no sample' sentinel otherwise.
+	 * f_reread and f_rescan start at -1 either way: the first qualifying
+	 * node makes them defined.
 	 */
-	if (ctx->has_timing)
-	{
-		ctx->f_join_filter = 0.;
-		ctx->f_scan_filter = 0.;
-		ctx->f_worst_splan = 0.;
-	}
+	if (ctx.has_timing)
+		ctx.f_join_filter = ctx.f_scan_filter = ctx.f_worst_splan = 0.;
 	else
-		ctx->f_join_filter = ctx->f_scan_filter = ctx->f_worst_splan = -1.;
+		ctx.f_join_filter = ctx.f_scan_filter = ctx.f_worst_splan = -1.;
+	ctx.f_reread = ctx.f_rescan = -1.;
 
-	(void) prediction_walker(pstate, (void *) ctx);
+	ctx.rescan_base = 1.;
+	ctx.parent_fraction = 1.;
+#ifdef USE_ASSERT_CHECKING
+	ctx.min_error = HUGE_VAL;
+#endif
+
+	(void) prediction_walker(queryDesc->planstate, (void *) &ctx);
 
 	/*
 	 * Every walked node's inclusive time is subtracted once: from its parent,
@@ -1527,14 +1564,13 @@ plan_error(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 	 * time; the clamps only add to the sum.  A smaller sum means that a time
 	 * was subtracted twice.
 	 */
-	Assert(!ctx->has_timing ||
-		   ctx->twa_weight >= ctx->subtree_time * (1. - 1e-9) - 1e-9);
+	Assert(!ctx.has_timing ||
+		   ctx.twa_weight >= ctx.subtree_time * (1. - 1e-9) - 1e-9);
 
-	/* Finally, average on the number of nodes */
-	if (ctx->nnodes > 0)
+	if (ctx.nnodes > 0)
 	{
-		ctx->avg_error /= ctx->nnodes;
-		ctx->rms_error = sqrt(ctx->rms_error / ctx->nnodes);
+		ctx.avg_error /= ctx.nnodes;
+		ctx.rms_error = sqrt(ctx.rms_error / ctx.nnodes);
 
 		/*
 		 * Weighted means, not divided by the number of nodes: the value stays
@@ -1543,35 +1579,47 @@ plan_error(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 		 * nothing to average with.  The time-weighted filter factors get the
 		 * deferred division by the sum of exclusive times here as well.
 		 */
-		if (ctx->has_timing && ctx->twa_weight > 0.)
+		if (ctx.has_timing && ctx.twa_weight > 0.)
 		{
-			ctx->twa_error /= ctx->twa_weight;
-			ctx->f_join_filter /= ctx->twa_weight;
-			ctx->f_scan_filter /= ctx->twa_weight;
+			ctx.twa_error /= ctx.twa_weight;
+			ctx.f_join_filter /= ctx.twa_weight;
+			ctx.f_scan_filter /= ctx.twa_weight;
 		}
 		else
 			/* not collected at this effort level, or no time to weigh by */
-			ctx->twa_error = ctx->f_join_filter = ctx->f_scan_filter = -1.;
+			ctx.twa_error = ctx.f_join_filter = ctx.f_scan_filter = -1.;
 
-		if (ctx->wca_weight > 0.)
-			ctx->wca_error /= ctx->wca_weight;
+		if (ctx.wca_weight > 0.)
+			ctx.wca_error /= ctx.wca_weight;
 		else
-			ctx->wca_error = -1.;
+			ctx.wca_error = -1.;
 
 		/*
 		 * A weighted mean can't leave the range of the node errors.  Allow
 		 * for the rounding of the sums.
 		 */
-		Assert(ctx->twa_error == -1. ||
-			   (ctx->twa_error >= ctx->min_error * (1. - 1e-9) &&
-				ctx->twa_error <= ctx->max_error * (1. + 1e-9)));
-		Assert(ctx->wca_error == -1. ||
-			   (ctx->wca_error >= ctx->min_error * (1. - 1e-9) &&
-				ctx->wca_error <= ctx->max_error * (1. + 1e-9)));
+		Assert(ctx.twa_error == -1. ||
+			   (ctx.twa_error >= ctx.min_error * (1. - 1e-9) &&
+				ctx.twa_error <= ctx.max_error * (1. + 1e-9)));
+		Assert(ctx.wca_error == -1. ||
+			   (ctx.wca_error >= ctx.min_error * (1. - 1e-9) &&
+				ctx.wca_error <= ctx.max_error * (1. + 1e-9)));
 	}
 	else
 		/* No nodes considered - no estimation can be made. */
-		ctx->avg_error = ctx->rms_error = ctx->twa_error = ctx->wca_error = -1.;
+		ctx.avg_error = ctx.rms_error = ctx.twa_error = ctx.wca_error = -1.;
 
-	return ctx->avg_error;
+	result->metric[PGTO_AVG_ERROR] = ctx.avg_error;
+	result->metric[PGTO_RMS_ERROR] = ctx.rms_error;
+	result->metric[PGTO_TWA_ERROR] = ctx.twa_error;
+	result->metric[PGTO_WCA_ERROR] = ctx.wca_error;
+	result->metric[PGTO_JOIN_FILTER] = ctx.f_join_filter;
+	result->metric[PGTO_SCAN_FILTER] = ctx.f_scan_filter;
+	result->metric[PGTO_WORST_SPLAN] = ctx.f_worst_splan;
+	result->metric[PGTO_REREAD] = ctx.f_reread;
+	result->metric[PGTO_RESCAN] = ctx.f_rescan;
+	result->metric[PGTO_NJOINS] = (double) ctx.njoins;
+
+	result->evaluated_nodes = ctx.nnodes;
+	result->plan_nodes = ctx.counter;
 }
