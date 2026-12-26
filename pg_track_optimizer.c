@@ -60,7 +60,8 @@ PG_MODULE_MAGIC_EXT(
 );
 #endif
 
-#define DATATBL_NCOLS	(19)
+/* dboid, queryid, query, the metrics, evaluated_nodes, plan_nodes, nexecs */
+#define DATATBL_NCOLS	(3 + PGTO_NMETRICS + 3)
 
 #define EXTENSION_NAME "pg_track_optimizer"
 
@@ -239,20 +240,11 @@ typedef struct DSMOptimizerTrackerEntry
 	int32					evaluated_nodes;	/* Number of plan nodes evaluated (last execution) */
 	int32					plan_nodes;			/* Total number of plan nodes (last execution) */
 
-	/* Cumulative statistics (accumulated across all executions) */
-	RStats					avg_error;			/* Average estimation error - running stats */
-	RStats					rms_error;			/* Root mean square error - running stats */
-	RStats					twa_error;			/* Time-weighted average error - running stats */
-	RStats					wca_error;			/* Weighted Cost Average error - running stats */
-	RStats					blks_accessed;		/* Shared and local hits + reads, plus temp blocks read */
-	RStats					temp_blks;			/* Temp blocks written - work_mem indicator */
-	RStats					exec_time;			/* Execution time per query - running stats (milliseconds) */
-	RStats					f_join_filter;	/* Maximum filtered rows (nfiltered1+nfiltered2) across JOIN nodes */
-	RStats					f_scan_filter;	/* Maximum nfiltered1 for leaf nodes in the query plan */
-	RStats					f_worst_splan;	/* Worst SubPlan factor: (nloops/log(nloops+1)) * (time/total_time) */
-	RStats					f_reread;		/* Parameterised scan factor */
-	RStats					f_rescan;		/* Non-parameterised rescan factor */
-	RStats					njoins;			/* Number of JOIN nodes per execution - running stats */
+	/*
+	 * Cumulative statistics (accumulated across all executions): running
+	 * statistics of every metric, indexed by PgtoMetric (see plan_error.h).
+	 */
+	RStats					metrics[PGTO_NMETRICS];
 	int64					nexecs;				/* Number of executions tracked */
 
 	/*
@@ -1076,10 +1068,11 @@ entry_release(uint64 cost)
 /*
  * Write (INSERT/UPDATE) an entry into the HTAB.
  *
- * Returns false if memory limit was exceeded.
+ * Does nothing if the query is not to be tracked, the backend has no database
+ * or the memory budget has no room for a new entry.
  */
-static bool
-store_data(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
+static void
+store_data(QueryDesc *queryDesc, PlanErrorResult *res)
 {
 	DSMOptimizerTrackerEntry   *entry;
 	DSMOptimizerTrackerKey		key;
@@ -1091,14 +1084,15 @@ store_data(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 
 	/* No database to store into: nothing to do */
 	if (htab == NULL)
-		return false;
+		return;
 
 	/* The backend's own store is opened once and never changes */
 	Assert(mystore.state != NULL && mystore.dbOid == MyDatabaseId &&
 		   mystore.state->dbOid == MyDatabaseId);
 
-	if (!(ctx->avg_error >= log_min_error || track_mode == TRACK_MODE_FORCED))
-		return false;
+	if (!(res->metric[PGTO_AVG_ERROR] >= log_min_error ||
+		  track_mode == TRACK_MODE_FORCED))
+		return;
 
 	memset(&key, 0, sizeof(DSMOptimizerTrackerKey));
 	key.dbOid = MyDatabaseId;
@@ -1132,7 +1126,7 @@ store_data(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 	if (entry == NULL)
 	{
 		if (!memory_available(entry_memory_cost(querylen)))
-			return false;
+			return;
 
 		entry = dshash_find_or_insert(htab, &key, &found);
 
@@ -1156,7 +1150,7 @@ store_data(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 		 * here would only make the next execution re-insert the same key.
 		 */
 		dshash_release_lock(htab, entry);
-		return false;
+		return;
 	}
 
 	/*
@@ -1164,8 +1158,8 @@ store_data(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 	 * These values are overwritten on each execution, showing only the latest
 	 * query execution metrics.
 	 */
-	entry->evaluated_nodes = ctx->nnodes;
-	entry->plan_nodes = ctx->counter;
+	entry->evaluated_nodes = res->evaluated_nodes;
+	entry->plan_nodes = res->plan_nodes;
 
 	if (!DsaPointerIsValid(entry->query_ptr))
 	{
@@ -1182,19 +1176,8 @@ store_data(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 		 *
 		 * The budget was checked before we got here, for both ways in.
 		 */
-		rstats_set_empty(&entry->avg_error);
-		rstats_set_empty(&entry->rms_error);
-		rstats_set_empty(&entry->twa_error);
-		rstats_set_empty(&entry->wca_error);
-		rstats_set_empty(&entry->blks_accessed);
-		rstats_set_empty(&entry->temp_blks);
-		rstats_set_empty(&entry->exec_time);
-		rstats_set_empty(&entry->f_join_filter);
-		rstats_set_empty(&entry->f_scan_filter);
-		rstats_set_empty(&entry->f_worst_splan);
-		rstats_set_empty(&entry->f_reread);
-		rstats_set_empty(&entry->f_rescan);
-		rstats_set_empty(&entry->njoins);
+		for (int i = 0; i < PGTO_NMETRICS; i++)
+			rstats_set_empty(&entry->metrics[i]);
 
 		entry->nexecs = 0;
 
@@ -1228,61 +1211,21 @@ store_data(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 	}
 
 	/*
-	 * Accumulate cumulative statistics across executions.
-	 *
-	 * All error metrics (avg_error, rms_error, twa_error, wca_error) are only
-	 * accumulated when non-negative. Negative values can occur legitimately when
-	 * calculations produce undefined results (e.g., division by zero cost in wca_error).
-	 *
-	 * blks_accessed & temp_blks: Always accumulated. Block access counts are
-	 * always >= 0 and represent valid physical I/O measurements for every
-	 * execution.
+	 * Accumulate cumulative statistics across executions.  A metric this
+	 * execution gives no sample of (-1, see PlanErrorResult) adds nothing,
+	 * not even a zero: its count then shows how many executions contributed.
+	 * Block counts, the execution time and the number of joins are always
+	 * sampled.
 	 */
-	if (ctx->avg_error >= 0.)
-		rstats_add_value(&entry->avg_error, ctx->avg_error);
-	if (ctx->rms_error >= 0.)
-		rstats_add_value(&entry->rms_error, ctx->rms_error);
-	if (ctx->twa_error >= 0.)
-		rstats_add_value(&entry->twa_error, ctx->twa_error);
-	if (ctx->wca_error >= 0.)
-		rstats_add_value(&entry->wca_error, ctx->wca_error);
-	Assert(ctx->blks_accessed >= 0);
-	rstats_add_value(&entry->blks_accessed, (double) ctx->blks_accessed);
-	Assert(ctx->temp_blks >= 0);
-	rstats_add_value(&entry->temp_blks, (double) ctx->temp_blks);
-
-	/*
-	 * Time-weighted factors are only computed when per-node timing was
-	 * collected (effort >= timing); plan_error() reports -1 otherwise and
-	 * the running statistics simply accumulate fewer samples.
-	 */
-	if (ctx->f_join_filter >= 0.)
-		rstats_add_value(&entry->f_join_filter, ctx->f_join_filter);
-	if (ctx->f_scan_filter >= 0.)
-		rstats_add_value(&entry->f_scan_filter, ctx->f_scan_filter);
-	if (ctx->f_worst_splan >= 0.)
-		rstats_add_value(&entry->f_worst_splan, ctx->f_worst_splan);
-
-	/*
-	 * -1 without per-node buffer usage (effort = full, or the query's own
-	 * EXPLAIN BUFFERS) or without a parameterised scan of a table with known
-	 * relpages: add no sample then, not even a zero.
-	 */
-	if (ctx->f_reread >= 0.)
-		rstats_add_value(&entry->f_reread, ctx->f_reread);
-
-	/*
-	 * -1 without per-node buffer usage or without a non-parameterised scan
-	 * executed more than once: no sample either.
-	 */
-	if (ctx->f_rescan >= 0.)
-		rstats_add_value(&entry->f_rescan, ctx->f_rescan);
-	Assert(ctx->njoins >= 0);
-	rstats_add_value(&entry->njoins, (double) ctx->njoins);
-
-	/* Accumulate execution-level totals */
-	Assert(ctx->totaltime >= 0.);
-	rstats_add_value(&entry->exec_time, ctx->totaltime);
+	Assert(res->metric[PGTO_BLKS_ACCESSED] >= 0. &&
+		   res->metric[PGTO_TEMP_BLKS] >= 0. &&
+		   res->metric[PGTO_EXEC_TIME] >= 0. &&
+		   res->metric[PGTO_NJOINS] >= 0.);
+	for (int i = 0; i < PGTO_NMETRICS; i++)
+	{
+		if (res->metric[i] >= 0.)
+			rstats_add_value(&entry->metrics[i], res->metric[i]);
+	}
 	entry->nexecs++;
 
 	/*
@@ -1299,16 +1242,13 @@ store_data(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 		pg_atomic_write_u32(&mystore.state->need_syncing, 1);
 
 	dshash_release_lock(htab, entry);
-
-	return true;
 }
 
 static void
 track_ExecutorEnd(QueryDesc *queryDesc)
 {
 	MemoryContext			oldcxt;
-	double					normalized_error = -1.0;
-	PlanEstimatorContext	ctx;
+	PlanErrorResult			res;
 
 	track_attach_shmem();
 	if (!pgto_query_instr_present(queryDesc) ||
@@ -1355,14 +1295,14 @@ track_ExecutorEnd(QueryDesc *queryDesc)
 		 queryDesc->planstate->instrument->nloops > 0) &&
 		pgto_query_total_ms(queryDesc) > 0.)
 	{
-		normalized_error = plan_error(queryDesc, &ctx);
+		plan_error(queryDesc, &res);
 
 		/*
 		 * Store data in the hash table and/or print it to the log. Decision on what
 		 * to do each routine makes individually.
 		 */
-		store_data(queryDesc, &ctx);
-		_explain_statement(queryDesc, normalized_error);
+		store_data(queryDesc, &res);
+		_explain_statement(queryDesc, res.metric[PGTO_AVG_ERROR]);
 	}
 
 	MemoryContextSwitchTo(oldcxt);
@@ -1657,20 +1597,9 @@ pg_track_optimizer(PG_FUNCTION_ARGS)
 			str = (char *) dsa_get_address(area, entry->query_ptr);
 			values[i++] = CStringGetTextDatum(str);
 
-			/* Fill-in cumulative statistics fields */
-			values[i++] = RStatsPGetDatum(&entry->avg_error);
-			values[i++] = RStatsPGetDatum(&entry->rms_error);
-			values[i++] = RStatsPGetDatum(&entry->twa_error);
-			values[i++] = RStatsPGetDatum(&entry->wca_error);
-			values[i++] = RStatsPGetDatum(&entry->blks_accessed);
-			values[i++] = RStatsPGetDatum(&entry->temp_blks);
-			values[i++] = RStatsPGetDatum(&entry->exec_time);
-			values[i++] = RStatsPGetDatum(&entry->f_join_filter);
-			values[i++] = RStatsPGetDatum(&entry->f_scan_filter);
-			values[i++] = RStatsPGetDatum(&entry->f_worst_splan);
-			values[i++] = RStatsPGetDatum(&entry->f_reread);
-			values[i++] = RStatsPGetDatum(&entry->f_rescan);
-			values[i++] = RStatsPGetDatum(&entry->njoins);
+			/* Cumulative statistics, in the order of PgtoMetric */
+			for (int m = 0; m < PGTO_NMETRICS; m++)
+				values[i++] = RStatsPGetDatum(&entry->metrics[m]);
 
 			values[i++] = Int32GetDatum(entry->evaluated_nodes);
 			values[i++] = Int32GetDatum(entry->plan_nodes);
@@ -2167,10 +2096,11 @@ _load_hash_table(PgtoStore *store)
 	 */
 	for (;;)
 	{
-		char   *str;
-		uint32	len;
-		uint64	cost;
-		bool	found;
+		char	   *str;
+		uint32		len;
+		uint64		cost;
+		bool		found;
+		dsa_pointer	query_ptr;
 
 		if (!pgto_fread(&f, &disk_entry, sizeof(DSMOptimizerTrackerEntry)))
 			goto read_error;
@@ -2255,29 +2185,13 @@ _load_hash_table(PgtoStore *store)
 		}
 
 		/*
-		 * TODO: copy all data in one operation. At least we will not do
-		 * annoying copy DSM pointer.
+		 * Copy the record in one go with the entry still marked incomplete,
+		 * then publish it, exactly as in store_data(): keep that store last.
 		 */
-		entry->evaluated_nodes = disk_entry.evaluated_nodes;
-		entry->plan_nodes = disk_entry.plan_nodes;
-		memcpy(&entry->avg_error, &disk_entry.avg_error, sizeof(RStats));
-		memcpy(&entry->rms_error, &disk_entry.rms_error, sizeof(RStats));
-		memcpy(&entry->twa_error, &disk_entry.twa_error, sizeof(RStats));
-		memcpy(&entry->wca_error, &disk_entry.wca_error, sizeof(RStats));
-		memcpy(&entry->blks_accessed, &disk_entry.blks_accessed, sizeof(RStats));
-		memcpy(&entry->temp_blks, &disk_entry.temp_blks, sizeof(RStats));
-		memcpy(&entry->exec_time, &disk_entry.exec_time, sizeof(RStats));
-		memcpy(&entry->f_join_filter, &disk_entry.f_join_filter, sizeof(RStats));
-		memcpy(&entry->f_scan_filter, &disk_entry.f_scan_filter, sizeof(RStats));
-		memcpy(&entry->f_worst_splan, &disk_entry.f_worst_splan, sizeof(RStats));
-		memcpy(&entry->f_reread, &disk_entry.f_reread, sizeof(RStats));
-		memcpy(&entry->f_rescan, &disk_entry.f_rescan, sizeof(RStats));
-		memcpy(&entry->njoins, &disk_entry.njoins, sizeof(RStats));
-
-		entry->nexecs = disk_entry.nexecs;
-
-		/* Publishes the entry, exactly as in store_data(): keep it last */
-		entry->query_ptr = disk_entry.query_ptr;
+		query_ptr = disk_entry.query_ptr;
+		disk_entry.query_ptr = InvalidDsaPointer;
+		*entry = disk_entry;
+		entry->query_ptr = query_ptr;
 
 		dshash_release_lock(htab, entry);
 		counter++;
