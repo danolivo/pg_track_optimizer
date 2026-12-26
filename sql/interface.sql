@@ -18,6 +18,17 @@ FROM pg_track_optimizer_status;
 \df pg_track_optimizer_reset
 \d pg_track_optimizer_status
 
+-- The view reads the current database only; the function reads one database
+-- given its OID, every database without an argument.
+SELECT 1 AS probe_one;
+SELECT (SELECT count(*) FROM pg_track_optimizer) =
+         (SELECT count(*) FROM pg_track_optimizer() t, pg_database d
+          WHERE t.dboid = d.oid AND d.datname = current_database())
+         AS view_reads_this_database,
+       (SELECT count(*) FROM pg_track_optimizer) > 0 AS view_has_rows,
+       (SELECT count(*) FROM pg_track_optimizer(0)) AS invalid_oid,
+       (SELECT count(*) FROM pg_track_optimizer(4294967295)) AS unknown_database;
+
 -- The schema is forced by the control file: neither an already-installed
 -- extension nor a fresh install may relocate it elsewhere.
 ALTER EXTENSION pg_track_optimizer SET SCHEMA public;
