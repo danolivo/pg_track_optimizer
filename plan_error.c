@@ -24,6 +24,7 @@
 #include "optimizer/optimizer.h"
 #include "utils/rel.h"
 
+#include "pgto_compat.h"
 #include "plan_error.h"
 
 /*
@@ -59,12 +60,7 @@ node_incl_time(PlanState *pstate)
 	/* Idempotent: the node may be finished already */
 	InstrEndLoop(pstate->instrument);
 
-#if PG_VERSION_NUM >= 190000
-	return INSTR_TIME_IS_ZERO(pstate->instrument->instr.total) ? 0. :
-		INSTR_TIME_GET_MILLISEC(pstate->instrument->instr.total);
-#else
-	return pstate->instrument->total * 1000.;
-#endif
+	return pgto_instr_total_ms(pstate->instrument);
 }
 
 /* Returns the time of an InitPlan still to be subtracted somewhere */
@@ -156,11 +152,7 @@ static void
 node_expr_refs(PlanState *pstate, NodeExprRefs *refs)
 {
 	Plan	   *plan = pstate->plan;
-#if PG_VERSION_NUM >= 190000
-	NodeInstrumentation *instr = pstate->instrument;
-#else
-	Instrumentation *instr = pstate->instrument;
-#endif
+	PgtoNodeInstr *instr = pstate->instrument;
 	bool		per_tuple;
 
 	refs->paramids = NULL;
@@ -294,11 +286,7 @@ node_page_accesses(PlanState *pstate)
 	if (pstate == NULL || pstate->instrument == NULL)
 		return 0.;
 
-#if PG_VERSION_NUM >= 190000
-	bufusage = &pstate->instrument->instr.bufusage;
-#else
-	bufusage = &pstate->instrument->bufusage;
-#endif
+	bufusage = pgto_instr_bufusage(pstate->instrument);
 
 	return (double) (bufusage->shared_blks_hit + bufusage->shared_blks_read +
 					 bufusage->local_blks_hit + bufusage->local_blks_read);
@@ -1106,11 +1094,7 @@ prediction_walker(PlanState *pstate, void *context)
 		 */
 		foreach_node(SubPlanState, sps, pstate->subPlan)
 		{
-#if PG_VERSION_NUM >= 190000
-			NodeInstrumentation	   *instr = sps->planstate->instrument;
-#else
-			Instrumentation		   *instr = sps->planstate->instrument;
-#endif
+			PgtoNodeInstr		   *instr = sps->planstate->instrument;
 			double					subplan_time;
 			double					loop_factor;
 			double					cost_factor;
@@ -1130,11 +1114,7 @@ prediction_walker(PlanState *pstate, void *context)
 				continue;
 
 			nloops = instr->nloops;
-#if PG_VERSION_NUM >= 190000
-			subplan_time = INSTR_TIME_GET_MILLISEC(instr->instr.total);
-#else
-			subplan_time = instr->total * 1000.;
-#endif
+			subplan_time = pgto_instr_total_ms(instr);
 			/*
 			 * Inclusive on purpose, unlike the twa_error weights: the
 			 * factor rates the whole SubPlan, its subtree included, as one
@@ -1301,11 +1281,8 @@ prediction_walker(PlanState *pstate, void *context)
 		 */
 		for (i = 0; i < pstate->worker_instrument->num_workers; i++)
 		{
-#if PG_VERSION_NUM >= 190000
-			NodeInstrumentation *instr = &pstate->worker_instrument->instrument[i];
-#else
-			Instrumentation	    *instr = &pstate->worker_instrument->instrument[i];
-#endif
+			PgtoNodeInstr *instr = &pstate->worker_instrument->instrument[i];
+
 			if (instr->nloops <= 0.0)
 			{
 				/*
@@ -1490,11 +1467,7 @@ plan_error(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 	ctx->rms_error = 0.;
 	ctx->twa_error = 0.;
 	ctx->wca_error = 0.;
-#if PG_VERSION_NUM >= 190000
-	ctx->totaltime = INSTR_TIME_GET_MILLISEC(queryDesc->query_instr->total);
-#else
-	ctx->totaltime = queryDesc->totaltime->total * 1000.;
-#endif
+	ctx->totaltime = pgto_query_total_ms(queryDesc);
 
 	/*
 	 * Guard for development and production cases
@@ -1514,46 +1487,21 @@ plan_error(QueryDesc *queryDesc, PlanEstimatorContext *ctx)
 	ctx->njoins = 0;
 
 	/*
-	 * Collect buffer usage statistics from this execution (summarise permanent,
-	 * local and temp tables blocks types).
-	 * For the sake of optimisation preciseness we don't differ blocks found in
-	 * memory and fetched from the disk - the optimiser doesn't predict that.
+	 * Buffer usage of the whole execution.  Hits and reads count alike: the
+	 * optimiser doesn't predict which pages are cached.
+	 *
+	 * page_accesses: relation pages only, shared and local - the denominator
+	 * of f_reread and f_rescan.  blks_accessed adds the temp blocks read.
+	 * temp_blks: temp blocks written, i.e. sorts and hashes spilling to disk,
+	 * which points at work_mem rather than at an optimisation error.
 	 */
-#if PG_VERSION_NUM >= 190000
-	ctx->blks_accessed = queryDesc->query_instr->bufusage.shared_blks_hit +
-						 queryDesc->query_instr->bufusage.shared_blks_read +
-						 queryDesc->query_instr->bufusage.local_blks_hit +
-						 queryDesc->query_instr->bufusage.local_blks_read +
-						 queryDesc->query_instr->bufusage.temp_blks_read;
-#else
-	ctx->blks_accessed = queryDesc->totaltime->bufusage.shared_blks_hit +
-						 queryDesc->totaltime->bufusage.shared_blks_read +
-						 queryDesc->totaltime->bufusage.local_blks_hit +
-						 queryDesc->totaltime->bufusage.local_blks_read +
-						 queryDesc->totaltime->bufusage.temp_blks_read;
-#endif
-
-	/*
-	 * Collect temp blocks written separately to help identify work_mem
-	 * issues. Temp blocks written indicate sorts/hash joins spilling to disk,
-	 * suggesting insufficient work_mem rather than optimization errors.
-	 */
-#if PG_VERSION_NUM >= 190000
-	ctx->temp_blks = queryDesc->query_instr->bufusage.temp_blks_written;
-#else
-	ctx->temp_blks = queryDesc->totaltime->bufusage.temp_blks_written;
-#endif
-
-	/* Relation pages only (no temp blocks): the denominator of f_reread */
 	{
-#if PG_VERSION_NUM >= 190000
-		BufferUsage *qbuf = &queryDesc->query_instr->bufusage;
-#else
-		BufferUsage *qbuf = &queryDesc->totaltime->bufusage;
-#endif
+		BufferUsage *qbuf = pgto_query_bufusage(queryDesc);
 
 		ctx->page_accesses = qbuf->shared_blks_hit + qbuf->shared_blks_read +
 							 qbuf->local_blks_hit + qbuf->local_blks_read;
+		ctx->blks_accessed = ctx->page_accesses + qbuf->temp_blks_read;
+		ctx->temp_blks = qbuf->temp_blks_written;
 	}
 
 	/*
