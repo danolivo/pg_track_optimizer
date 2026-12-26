@@ -22,7 +22,7 @@
  * Copyright (c) 2024-2026, Andrei Lepikhov
  *
  * IDENTIFICATION
- *	  contrib/pg_track_optimizer/rstats.c
+ *	  pg_track_optimizer/rstats.c
  *
  * LICENSE
  *	  This software may be modified and distributed under the terms

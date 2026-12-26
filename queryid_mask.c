@@ -43,13 +43,13 @@
  * therefore be silently useless on 17.  Masking both keeps one code path
  * correct on either, and keeps working if the choice changes again.
  *
- * Copyright (c) 2024-2025 Andrei Lepikhov
+ * Copyright (c) 2024-2026, Andrei Lepikhov
  *
  * This software may be modified and distributed under the terms
  * of the MIT licence. See the LICENSE file for details.
  *
  * IDENTIFICATION
- *	  contrib/pg_track_optimizer/queryid_mask.c
+ *	  pg_track_optimizer/queryid_mask.c
  *
  *-------------------------------------------------------------------------
  */

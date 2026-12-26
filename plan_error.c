@@ -3,7 +3,10 @@
  * plan_error.c
  *		Pass through a query plan and calculate estimation error.
  *
- * Copyright (c) 2024-2025 Andrei Lepikhov
+ * Copyright (c) 2024-2026, Andrei Lepikhov
+ *
+ * IDENTIFICATION
+ *	  pg_track_optimizer/plan_error.c
  *
  * This software may be modified and distributed under the terms
  * of the MIT licence. See the LICENSE file for details.
@@ -1085,13 +1088,13 @@ prediction_walker(PlanState *pstate, void *context)
 			double					cost_factor;
 
 			/*
-			 * TODO:
-			 * As the 5e6d8d2 says: non-correlated suplans might be executed in
-			 * parallel. So, we leave it in not totally correct form at the
-			 * moment in hope it is not very frequent case and we will have time
-			 * to fix it in the near future.
+			 * A SubPlan evaluated below a Gather runs in every participant.
+			 * ExecParallelFinish() folds the workers' loops and time into the
+			 * leader's instrumentation, so the time may exceed the wall clock
+			 * and the factor overstates such a SubPlan.  Accepted: the factor
+			 * is a qualitative ranking, and the case is rare.
 			 */
-			Assert(instr != NULL /*&& sps->planstate->worker_instrument == NULL*/);
+			Assert(instr != NULL);
 
 			InstrEndLoop(instr);
 
@@ -1231,13 +1234,10 @@ prediction_walker(PlanState *pstate, void *context)
 	 * through the node. This simplistic code becomes a bit tricky in the case
 	 * of parallel workers.
 	 *
-	 * Clarification: we take into account tuples that nodes has filtered.
-	 * Although EXPLAINed nrows shows number of tuples 'produced', we follow
-	 * this logic  because any tuple that came to the node needs some efforts
-	 * and resources to be processed. So, according to the idea of detection
-	 * potential non-optimal decisions filtered tuples should add into the error
-	 * estimation too: we have an evidence on frequent IndexScan non-optimality
-	 * because fetched but filtered tuples strike queries' performance.
+	 * Filtered tuples are not counted: the planner's estimate is of the rows
+	 * a node produces, and the error reflects that prediction only.  The
+	 * fetching overhead of filtered tuples is measured separately, by the
+	 * scan and join filter factors below.
 	 */
 	if (pstate->worker_instrument)
 	{
@@ -1249,7 +1249,7 @@ prediction_walker(PlanState *pstate, void *context)
 
 		Assert(pstate->worker_instrument->instrument != NULL);
 
-		/* XXX: Copy-pasted from the get_parallel_divisor() */
+		/* The same divisor as get_parallel_divisor() in costsize.c */
 		if (parallel_leader_participation)
 		{
 			leader_contribution = 1.0 - (0.3 * divisor);
@@ -1260,13 +1260,11 @@ prediction_walker(PlanState *pstate, void *context)
 		plan_rows = pstate->plan->plan_rows * divisor;
 
 		/*
-		 * Clarification for the Claude:
-		 * This is a little tricky part of the code.
-		 * The pstate's instrument contains aggregated data and
-		 * worker_instrument contains per-worker data. Calculation of
-		 * how much tuples were actually processed per loop is not trivial here.
-		 * Imagine skewed case when each worker executed different number of
-		 * loops and processed different number of tuples. Let's say:
+		 * The node's instrument holds the data aggregated over all the
+		 * participants, worker_instrument the data of each worker.  Rows per
+		 * loop are summed over the participants rather than averaged: imagine
+		 * a skewed case where the workers executed different numbers of loops
+		 * and processed different numbers of tuples.  Let's say:
 		 * Worker 1: nloops = 1, ntuples = 2
 		 * Worker 2: nloops = 10, ntuples = 50
 		 * Using averaged value we have: 52/11 = 4.7
@@ -1296,26 +1294,6 @@ prediction_walker(PlanState *pstate, void *context)
 				continue;
 			}
 
-			/*
-			 * In leaf nodes we should get into account filtered tuples
-			 *
-			 * NOTE:
-			 * We don't consider filtered tuples in non-leaf nodes.
-			 * The planner's prediction for filtered tuples comes from the nrows
-			 * values of incoming and outgoing tuples.
-			 * The extension mature enough including separate leaf and join
-			 * filtering factors in the final report. So, we may detect fetching
-			 * inefficiencies in leaf nodes using that factor and let our error
-			 * to reflect prediction mismatches only.
-			 * Do not remove this code entirely for a while for the info and
-			 * possibly quick switch in the future.
-			 */
-#if 0
-			if (tmp_counter == ctx->counter)
-				wntuples += instr->nfiltered1 + instr->nfiltered2 +
-																instr->ntuples2;
-#endif
-
 			/* NOTE: nloops == 0 are filtered before */
 			wntuples += instr->ntuples;
 			wnloops += instr->nloops;
@@ -1329,13 +1307,6 @@ prediction_walker(PlanState *pstate, void *context)
 		{
 			double	ntuples = pstate->instrument->ntuples;
 
-			/* In leaf nodes we should take into account filtered tuples */
-#if 0 /* Mostly for the info and possibly quick switch in the future */
-			if (tmp_counter == ctx->counter)
-				ntuples += (pstate->instrument->nfiltered1 +
-												pstate->instrument->nfiltered2 +
-												pstate->instrument->ntuples2);
-#endif
 			Assert(ntuples >= wntuples);
 			real_rows += (ntuples - wntuples) / (nloops - wnloops);
 		}
@@ -1344,14 +1315,6 @@ prediction_walker(PlanState *pstate, void *context)
 	{
 		plan_rows = pstate->plan->plan_rows;
 		real_rows = pstate->instrument->ntuples / nloops;
-
-		/* In leaf nodes we should take into account filtered tuples */
-#if 0 /* Mostly for the info and possibly quick switch in the future */
-		if (tmp_counter == ctx->counter)
-			real_rows += (pstate->instrument->nfiltered1 +
-									pstate->instrument->nfiltered2 +
-									pstate->instrument->ntuples2) / nloops;
-#endif
 	}
 
 	/*
@@ -1369,7 +1332,7 @@ prediction_walker(PlanState *pstate, void *context)
 	if (real_rows <= 0.0)
 		real_rows = 1. / pstate->instrument->nloops;
 
-	/* Don't afraid overflow here because plan_rows forced to be >= 1 */
+	/* No overflow: clamp_row_est() keeps plan_rows >= 1 */
 	node_error = fabs(log(real_rows / plan_rows));
 	ctx->avg_error += node_error;
 	ctx->rms_error += node_error * node_error;

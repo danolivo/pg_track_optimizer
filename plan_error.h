@@ -3,7 +3,10 @@
  * plan_error.h
  *		Pass through a query plan and calculate estimation error.
  *
- * Copyright (c) 2024-2025 Andrei Lepikhov
+ * Copyright (c) 2024-2026, Andrei Lepikhov
+ *
+ * IDENTIFICATION
+ *	  pg_track_optimizer/plan_error.h
  *
  * This software may be modified and distributed under the terms
  * of the MIT licence. See the LICENSE file for details.
@@ -20,8 +23,7 @@
  * Data structure used for error estimation as well as for statistics gathering.
  *
  * NOTES:
- * 1. Need to consider that cost may be potentially zero. What about totaltime?
- * 2. twa_error and wca_error are weighted means of the node errors: each is
+ * twa_error and wca_error are weighted means of the node errors: each is
  * Sum(e_i * w_i) / Sum(w_i) over the assessed nodes, so it lies between the
  * smallest and the largest node error, whatever the plan size.  The weights
  * are exclusive: the node's own time (or cost) without its children.  The
@@ -71,8 +73,8 @@ typedef struct PlanEstimatorContext
 	int		nnodes;
 
 	/*
-	 * Total number of nodes in the plan. Originally used to detect leaf nodes.
-	 * Now, it is a part of statistics.
+	 * Total number of nodes in the plan.  prediction_walker() also detects
+	 * leaf nodes by it: a node is a leaf if the descent visited nothing.
 	 */
 	int 	counter;
 
@@ -86,8 +88,8 @@ typedef struct PlanEstimatorContext
 	double	wca_error;
 
 	/* Buffer usage statistics for this query execution */
-	int64	blks_accessed;	/* Sum of all block hits, reads, and writes */
-	int64	temp_blks;		/* Temp blocks (read + written) - indicates work_mem issues */
+	int64	blks_accessed;	/* Shared and local hits + reads, plus temp blocks read */
+	int64	temp_blks;		/* Temp blocks written - indicates work_mem issues */
 
 	/*
 	 * Relation page accesses of the whole query: shared and local, hits and

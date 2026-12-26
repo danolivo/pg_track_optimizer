@@ -1,4 +1,4 @@
-# contrib/pg_track_optimizer/Makefile
+# pg_track_optimizer/Makefile
 
 MODULE_big = pg_track_optimizer
 OBJS = \

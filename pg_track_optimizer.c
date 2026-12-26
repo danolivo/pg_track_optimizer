@@ -3,13 +3,13 @@
  * pg_track_optimizer.c
  *		Passing through a query plan, detect planning issues.
  *
- * Copyright (c) 2024-2025 Andrei Lepikhov
+ * Copyright (c) 2024-2026, Andrei Lepikhov
  *
  * This software may be modified and distributed under the terms
  * of the MIT licence. See the LICENSE file for details.
  *
  * IDENTIFICATION
- *	  contrib/pg_track_optimizer/pg_track_optimizer.c
+ *	  pg_track_optimizer/pg_track_optimizer.c
  *
  *-------------------------------------------------------------------------
  */
@@ -224,9 +224,6 @@ typedef struct PgtoStore
 
 /*
  * Key for the tracker hash table.
- * Since it is impossible to imagine when a query could be used in another
- * database, use the database oid to reduce chance of collision and possible
- * other filtering options.
  */
 typedef struct DSMOptimizerTrackerKey
 {
@@ -253,8 +250,8 @@ typedef struct DSMOptimizerTrackerEntry
 	RStats					rms_error;			/* Root mean square error - running stats */
 	RStats					twa_error;			/* Time-weighted average error - running stats */
 	RStats					wca_error;			/* Weighted Cost Average error - running stats */
-	RStats					blks_accessed;		/* Block I/O (hits + reads + writes) - running stats */
-	RStats					temp_blks;			/* Temp blocks (read + written) - work_mem indicator */
+	RStats					blks_accessed;		/* Shared and local hits + reads, plus temp blocks read */
+	RStats					temp_blks;			/* Temp blocks written - work_mem indicator */
 	RStats					exec_time;			/* Execution time per query - running stats (milliseconds) */
 	RStats					f_join_filter;	/* Maximum filtered rows (nfiltered1+nfiltered2) across JOIN nodes */
 	RStats					f_scan_filter;	/* Maximum nfiltered1 for leaf nodes in the query plan */
@@ -279,8 +276,8 @@ typedef struct DSMOptimizerTrackerEntry
 	 * NB: the allocation is therefore performed into a local variable and
 	 * published in a single store.  Keep it the last failure-prone operation
 	 * of the window: an error between a successful allocation and that store
-	 * orphans the allocation (nothing references it, so not even reset can
-	 * reclaim it - only a hash table reset that destroys the DSA does).
+	 * orphans the allocation - nothing references it, so not even reset can
+	 * reclaim it, and it stays until the restart frees the DSA.
 	 *
 	 * Accessed only under the entry's dshash partition lock; LWLock
 	 * acquire/release provides the required memory barriers.
@@ -352,16 +349,11 @@ static void track_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
  * - NORMAL - track the query if the log_min_error threshold is exceeded
  * - FORCED - track each query
  * - DISABLED - do not track any queries
- *
- * XXX: What about DML commands? It seems they use nfilteredX/ntuples2
- * instrumentation fields in a way we don't count here. Is it a subject for
- * correction our method?
  */
 typedef enum
 {
 	TRACK_MODE_NORMAL,
 	TRACK_MODE_FORCED,
-	/* XXX: Do we need 'frozen' mode ? */
 	TRACK_MODE_DISABLED,
 } TrackMode;
 
@@ -944,7 +936,8 @@ track_attach_shmem(void)
 }
 
 /*
- * Here we need it to enable instrumentation.
+ * Request the instrumentation that the tracked query needs, before the
+ * executor sets up its plan state.
  */
 static void
 explain_ExecutorStart(QueryDesc *queryDesc, int eflags)
@@ -992,7 +985,8 @@ explain_ExecutorStart(QueryDesc *queryDesc, int eflags)
 }
 
 /*
- * Copy-paste from auto_explain code
+ * Write the plan of a query whose error crossed log_min_error to the server
+ * log, the way auto_explain does.
  */
 static void
 _explain_statement(QueryDesc *queryDesc, double normalized_error)
@@ -1034,9 +1028,9 @@ _explain_statement(QueryDesc *queryDesc, double normalized_error)
 	 * Note: we rely on the existing logging of context or
 	 * debug_query_string to identify just which statement is being
 	 * reported.  This isn't ideal but trying to do it here would
-	 * often result in duplication.
-	 * NOTE: Don't afraid special symbols inside a query plan: errmsg works out
-	 * this issue (see, autoexplain do the same).
+	 * often result in duplication.  Special characters inside the plan text
+	 * are safe: it is passed as an argument of the format, not as the format
+	 * itself, as auto_explain does.
 	 */
 	ereport(LOG,
 			(errmsg("queryId: "INT64_FORMAT" duration: %.3f ms, relative error: %.4lf, plan:\n%s",
@@ -1069,10 +1063,10 @@ entry_memory_cost(Size len)
  * Deliberately racy: the check is made before the hash table partition lock
  * is held, so concurrent backends may all see room and each admit one entry.
  * The overshoot is bounded by the number of backends inserting at that
- * instant times the cost of an entry - and because the query text is not
- * capped, a single entry can be as large as the longest statement the server
- * accepts.  Sizing hash_mem for a workload of machine-generated statements
- * has to allow for that.
+ * instant times the cost of an entry - and unless query_text_max_length caps
+ * the query text, a single entry can be as large as the longest statement the
+ * server accepts.  Sizing hash_mem for a workload of machine-generated
+ * statements has to allow for that.
  */
 static bool
 memory_available(uint64 cost)
@@ -1116,7 +1110,7 @@ entry_release(uint64 cost)
 }
 
 /*
- * Write (UBSERT/UPDATE) an entry into the HTAB.
+ * Write (INSERT/UPDATE) an entry into the HTAB.
  *
  * Returns false if memory limit was exceeded.
  */
@@ -1368,7 +1362,7 @@ track_ExecutorEnd(QueryDesc *queryDesc)
 		 */
 		goto end;
 
-	/* TODO: need shared state 'status' instead of assertions */
+	/* explain_ExecutorStart() requested at least row counts for the plan */
 	Assert(queryDesc->planstate->instrument &&
 		   queryDesc->instrument_options & INSTRUMENT_ROWS);
 
@@ -1475,7 +1469,7 @@ _PG_init(void)
 							 NULL);
 
 	DefineCustomIntVariable("pg_track_optimizer.hash_mem",
-							"Maximum size of DSM memory for the hash tables",
+							"Memory budget charged for the hash table entries and query texts",
 							"Bounds the entries and the query texts of all "
 							"databases together; new queries stop being "
 							"tracked once it is spent",
@@ -1792,8 +1786,8 @@ reset_htab(void)
 			entry_release(cost);
 
 			/*
-			 * htab_counter may be changes simultaneously. So, calculate how
-			 * much entries we removed using a local variable.
+			 * htab_counter may change concurrently, so count the removed
+			 * entries in a local variable.
 			 */
 			counter++;
 		}
@@ -1906,12 +1900,12 @@ static const char *DATA_PG_VERSION_STR = PG_VERSION_STR;
 
 /*
  * IMPLEMENTATION NOTES:
- * dump/restore statistics is an optional procedure that is executed in
- * an infrequent and non-concurrent mode. Also, it is not any critical for
- * production - it should be executed in testing environment, on replica or
- * in a maintenance window. So, for the sake of laconic and clear code, use
- * simplistic coding approach with a single fsync if the flush operation has
- * been done successfully.
+ * The statistics file is an optional cache, not a durable store: a crash
+ * loses what accumulated since the last flush.  Flushes run concurrently for
+ * different databases - auto_flush writes on every backend exit - but are
+ * serialised per database by the database's flush lock, and the on-exit flush
+ * skips rather than waits when that lock is busy.  A flush writes a temporary
+ * file, fsyncs it once and renames it into place.
  *
  * NOTE: query execution statistics inherently platform-dependent. So, skip
  * reading the data file if PG_VERSION_STR has been changed.
@@ -2126,7 +2120,6 @@ error:
  * NOTE: Must be executed in a safe state where no concurrency is present:
  * pgto_store_open() calls it before the table is published, holding the
  * directory partition lock of the database.
- * TODO: we may add 'reload' option if user wants to fix a problem.
  *
  * Records are read until an EOF marker entry is encountered (queryId=0 and
  * dbOid=InvalidOid). After the EOF marker, a stored record count is read

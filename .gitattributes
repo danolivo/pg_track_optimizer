@@ -1,0 +1,6 @@
+# Kept out of the release archive built by "make dist" (git archive):
+# repository tooling, not part of the extension.
+.gitattributes	export-ignore
+.gitignore		export-ignore
+.github			export-ignore
+CLAUDE.md		export-ignore
