@@ -1,6 +1,6 @@
 #!/usr/bin/perl
 # Test flush and load functionality with server restart
-# This test reproduces the EOF handling bug in _load_hash_table()
+# This test reproduces the EOF handling bug in pgto_store_load()
 
 use strict;
 use warnings;
@@ -63,7 +63,7 @@ my $file_size = -s $flush_file;
 note("Flush file size: $file_size bytes");
 ok($file_size > 0, 'Flush file should not be empty');
 
-# Now restart the server - this triggers _load_hash_table()
+# Now restart the server - this triggers pgto_store_load()
 note("Restarting server to trigger load from disk...");
 $node->restart;
 

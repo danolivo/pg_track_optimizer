@@ -1,11 +1,11 @@
 #!/usr/bin/perl
-# Test that a failure during hash-entry initialization in store_data()
+# Test that a failure during hash-entry initialization in pgto_store_execution()
 # cannot expose a half-initialized ("torn") entry to readers.
 #
 # A torn entry would have a valid key but garbage statistics and, worst of
 # all, a garbage query_ptr: every later sequential scan of the hash table
 # (the pg_track_optimizer() SRF, flush, reset) would dereference it and
-# crash.  store_data() prevents that by using query_ptr itself as the
+# crash.  pgto_store_execution() prevents that by using query_ptr itself as the
 # validity marker: it is set to InvalidDsaPointer as the first store after
 # the entry is inserted and assigned the real allocation as the last store
 # of initialization, so any failure in between leaves an entry that readers
