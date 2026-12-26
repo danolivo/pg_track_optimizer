@@ -46,6 +46,7 @@
 #include "utils/tuplestore.h"
 #include "utils/wait_event.h"
 
+#include "pgto_compat.h"
 #include "plan_error.h"
 #include "queryid_mask.h"
 #include "rstats.h"
@@ -60,13 +61,6 @@ PG_MODULE_MAGIC_EXT(
 #endif
 
 #define DATATBL_NCOLS	(19)
-
-/* INJECTION_POINT() grew a second argument in PostgreSQL 18 */
-#if PG_VERSION_NUM >= 180000
-#define PGTO_INJECTION_POINT(name) INJECTION_POINT(name, NULL)
-#else
-#define PGTO_INJECTION_POINT(name) INJECTION_POINT(name)
-#endif
 
 #define EXTENSION_NAME "pg_track_optimizer"
 
@@ -295,9 +289,7 @@ static dshash_parameters dsh_params = {
 	sizeof(DSMOptimizerTrackerEntry),
 	dshash_memcmp,
 	dshash_memhash,
-#if PG_VERSION_NUM >= 170000
 	dshash_memcpy,
-#endif
 	0
 };
 
@@ -306,9 +298,7 @@ static dshash_parameters dir_params = {
 	sizeof(PgtoDirEntry),
 	dshash_memcmp,
 	dshash_memhash,
-#if PG_VERSION_NUM >= 170000
 	dshash_memcpy,
-#endif
 	0
 };
 
@@ -522,11 +512,7 @@ pgto_remove_stale_files(void)
  * DSM registry.
  */
 static void
-#if PG_VERSION_NUM < 190000
-pgto_init_budget(void *ptr)
-#else
-pgto_init_budget(void *ptr, void *arg)
-#endif
+pgto_init_budget(PGTO_DSM_INIT_ARGS)
 {
 	PgtoBudget *state = (PgtoBudget *) ptr;
 
@@ -553,25 +539,15 @@ pgto_init_budget(void *ptr, void *arg)
  * the lock on DSM registry.
  */
 static void
-#if PG_VERSION_NUM < 190000
-pgto_init_root(void *ptr)
-#else
-pgto_init_root(void *ptr, void *arg)
-#endif
+pgto_init_root(PGTO_DSM_INIT_ARGS)
 {
 	PgtoRoot   *state = (PgtoRoot *) ptr;
 
 	Assert(area == NULL && directory == NULL);
 
-#if PG_VERSION_NUM < 190000
-	state->dsa_tranche_id = LWLockNewTrancheId();
-	state->hash_tranche_id = LWLockNewTrancheId();
-	state->flush_tranche_id = LWLockNewTrancheId();
-#else
-	state->dsa_tranche_id = LWLockNewTrancheId("pgto_dsa");
-	state->hash_tranche_id = LWLockNewTrancheId("pgto_hash");
-	state->flush_tranche_id = LWLockNewTrancheId("pgto_flush");
-#endif
+	state->dsa_tranche_id = pgto_new_tranche("pgto_dsa");
+	state->hash_tranche_id = pgto_new_tranche("pgto_hash");
+	state->flush_tranche_id = pgto_new_tranche("pgto_flush");
 	pgto_set_hash_tranche(state->hash_tranche_id);
 
 	area = dsa_create(state->dsa_tranche_id);
@@ -605,17 +581,10 @@ pgto_attach_root(void)
 
 	mctx = MemoryContextSwitchTo(TopMemoryContext);
 
-#if PG_VERSION_NUM < 190000
-	budget = GetNamedDSMSegment(PGTO_BUDGET_NAME, sizeof(PgtoBudget),
-								pgto_init_budget, &found);
-	root = GetNamedDSMSegment(PGTO_ROOT_NAME, sizeof(PgtoRoot),
-							  pgto_init_root, &found);
-#else
-	budget = GetNamedDSMSegment(PGTO_BUDGET_NAME, sizeof(PgtoBudget),
-								pgto_init_budget, &found, NULL);
-	root = GetNamedDSMSegment(PGTO_ROOT_NAME, sizeof(PgtoRoot),
-							  pgto_init_root, &found, NULL);
-#endif
+	budget = pgto_get_named_segment(PGTO_BUDGET_NAME, sizeof(PgtoBudget),
+									pgto_init_budget, &found);
+	root = pgto_get_named_segment(PGTO_ROOT_NAME, sizeof(PgtoRoot),
+								  pgto_init_root, &found);
 
 	if (found)
 	{
@@ -642,12 +611,10 @@ pgto_attach_root(void)
 
 	dsa_pin_mapping(area);
 
-#if PG_VERSION_NUM < 190000
 	/* Names are backend-local before PostgreSQL 19: register them here */
-	LWLockRegisterTranche(root->dsa_tranche_id, "pgto_dsa");
-	LWLockRegisterTranche(root->hash_tranche_id, "pgto_hash");
-	LWLockRegisterTranche(root->flush_tranche_id, "pgto_flush");
-#endif
+	pgto_register_tranche(root->dsa_tranche_id, "pgto_dsa");
+	pgto_register_tranche(root->hash_tranche_id, "pgto_hash");
+	pgto_register_tranche(root->flush_tranche_id, "pgto_flush");
 
 	MemoryContextSwitchTo(mctx);
 }
@@ -996,11 +963,8 @@ _explain_statement(QueryDesc *queryDesc, double normalized_error)
 
 	if (log_min_error < 0. || normalized_error < log_min_error)
 		return;
-#if PG_VERSION_NUM >= 190000
-	msec = INSTR_TIME_GET_MILLISEC(queryDesc->query_instr->total);
-#else
-	msec = queryDesc->totaltime->total * 1000.0;
-#endif
+
+	msec = pgto_query_total_ms(queryDesc);
 	/*
 	 * We are triggered by an estimation error. So, show only the options which
 	 * can be useful to determine a possible solution.  Timing and buffers in
@@ -1347,12 +1311,7 @@ track_ExecutorEnd(QueryDesc *queryDesc)
 	PlanEstimatorContext	ctx;
 
 	track_attach_shmem();
-#if PG_VERSION_NUM >= 190000
-	if (!queryDesc->query_instr ||
-		!(queryDesc->query_instr_options & INSTRUMENT_TIMER) ||
-#else
-	if (!queryDesc->totaltime ||
-#endif
+	if (!pgto_query_instr_present(queryDesc) ||
 		!track_optimizer_enabled(queryDesc, queryDesc->estate->es_top_eflags) ||
 		queryDesc->plannedstmt->queryId == 0)
 		/*
@@ -1393,13 +1352,8 @@ track_ExecutorEnd(QueryDesc *queryDesc)
 	 * incremented if EXPLAIN ANALYZE called InstrEndLoop before us).
 	 */
 	if ((queryDesc->planstate->instrument->running ||
-		queryDesc->planstate->instrument->nloops > 0) &&
-#if PG_VERSION_NUM >= 190000
-		!INSTR_TIME_IS_ZERO(queryDesc->query_instr->total)
-#else
-		queryDesc->totaltime->total > 0.0
-#endif
-		)
+		 queryDesc->planstate->instrument->nloops > 0) &&
+		pgto_query_total_ms(queryDesc) > 0.)
 	{
 		normalized_error = plan_error(queryDesc, &ctx);
 

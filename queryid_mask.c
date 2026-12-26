@@ -63,18 +63,8 @@
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 
+#include "pgto_compat.h"
 #include "queryid_mask.h"
-
-/*
- * post_parse_analyze_hook receives the JumbleState by const pointer from
- * PostgreSQL 19 on.  We only pass it along, so a typedef is enough to keep one
- * definition of the hook compiling everywhere.
- */
-#if PG_VERSION_NUM >= 190000
-typedef const JumbleState *pgto_jumble_state;
-#else
-typedef JumbleState *pgto_jumble_state;
-#endif
 
 /*
  * Identity handed to the jumbler in place of a temporary relation's own.  The
