@@ -3,7 +3,10 @@
  * queryid_mask.h
  *		Collapse temporary relation identities in the query fingerprint.
  *
- * Copyright (c) 2024-2025 Andrei Lepikhov
+ * Copyright (c) 2024-2026, Andrei Lepikhov
+ *
+ * IDENTIFICATION
+ *	  pg_track_optimizer/queryid_mask.h
  *
  * This software may be modified and distributed under the terms
  * of the MIT licence. See the LICENSE file for details.
