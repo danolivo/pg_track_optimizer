@@ -421,7 +421,7 @@ effort_instrument_options(void)
 
 void _PG_init(void);
 
-static uint32 _load_hash_table(PgtoStore *store);
+static void _load_hash_table(PgtoStore *store);
 /* _flush_hash_table() result when the write failed below ERROR level */
 #define PGTO_FLUSH_FAILED	PG_UINT32_MAX
 
@@ -734,7 +734,7 @@ pgto_store_open(Oid dbOid, bool create, PgtoStore *store)
 	PG_TRY();
 	{
 		/* Failures inside are soft: they leave the table empty */
-		(void) _load_hash_table(&tmp);
+		_load_hash_table(&tmp);
 	}
 	PG_CATCH();
 	{
@@ -1870,6 +1870,57 @@ static const char *DATA_PG_VERSION_STR = PG_VERSION_STR;
  */
 
 /*
+ * A statistics file being written or read, with the running CRC32C checksum
+ * of everything that went through it.
+ */
+typedef struct PgtoFile
+{
+	File		fd;
+	off_t		pos;
+	pg_crc32c	crc;
+} PgtoFile;
+
+/*
+ * Write 'len' bytes at the current position and add them to the checksum.
+ * Returns false on failure, with errno set for %m.
+ */
+static bool
+pgto_fwrite(PgtoFile *f, const void *buf, size_t len)
+{
+	ssize_t		written;
+
+	errno = 0;
+	written = FileWrite(f->fd, buf, len, f->pos, WAIT_EVENT_DATA_FILE_WRITE);
+	if (written != (ssize_t) len)
+	{
+		/* A short write that sets no errno means the disk is full */
+		if (errno == 0)
+			errno = ENOSPC;
+		return false;
+	}
+
+	COMP_CRC32C(f->crc, buf, len);
+	f->pos += len;
+	return true;
+}
+
+/*
+ * Read 'len' bytes at the current position and add them to the checksum.
+ * Returns false if the file ends before or cannot be read.
+ */
+static bool
+pgto_fread(PgtoFile *f, void *buf, size_t len)
+{
+	if (FileRead(f->fd, buf, len, f->pos,
+				 WAIT_EVENT_DATA_FILE_READ) != (ssize_t) len)
+		return false;
+
+	COMP_CRC32C(f->crc, buf, len);
+	f->pos += len;
+	return true;
+}
+
+/*
  * Specifics of storing the dshash table:
  * We don't block the table entirely, so we don't know how many records
  * will be eventually stored. We write an EOF marker entry (with queryId=0
@@ -1890,12 +1941,10 @@ _flush_hash_table(PgtoStore *store, int elevel)
 	DSMOptimizerTrackerEntry	eof_entry;
 	char						tmpfile[MAXPGPATH];
 	char						filename[MAXPGPATH];
-	File						file = -1;
-	ssize_t						written;
+	PgtoFile					f;
+	pg_crc32c					crc;
 	uint32						counter = 0;
 	const uint32				verstr_len = strlen(DATA_PG_VERSION_STR);
-	off_t						filepos = 0;
-	pg_crc32c					crc;
 	int							save_errno;
 	bool						scanning = false;
 
@@ -1904,8 +1953,8 @@ _flush_hash_table(PgtoStore *store, int elevel)
 	pgto_file_path(store->dbOid, true, tmpfile);
 	pgto_file_path(store->dbOid, false, filename);
 
-	file = PathNameOpenFile(tmpfile, O_CREAT | O_WRONLY | O_TRUNC | PG_BINARY);
-	if (file < 0)
+	f.fd = PathNameOpenFile(tmpfile, O_CREAT | O_WRONLY | O_TRUNC | PG_BINARY);
+	if (f.fd < 0)
 	{
 		ereport(elevel,
 			(errcode_for_file_access(),
@@ -1913,38 +1962,15 @@ _flush_hash_table(PgtoStore *store, int elevel)
 			 EXTENSION_NAME, tmpfile)));
 		return PGTO_FLUSH_FAILED;
 	}
+	f.pos = 0;
+	INIT_CRC32C(f.crc);
 
-	/* Initialize CRC32C checksum computation */
-	INIT_CRC32C(crc);
-
-	/* Add a header to the file for more reliable identification of the data */
-	written = FileWrite(file, &DATA_FILE_HEADER, sizeof(uint32), filepos,
-						WAIT_EVENT_DATA_FILE_WRITE);
-	if (written != sizeof(uint32))
+	/* A header for more reliable identification of the data */
+	if (!pgto_fwrite(&f, &DATA_FILE_HEADER, sizeof(uint32)) ||
+		!pgto_fwrite(&f, &DATA_FORMAT_VERSION, sizeof(uint32)) ||
+		!pgto_fwrite(&f, &verstr_len, sizeof(uint32)) ||
+		!pgto_fwrite(&f, DATA_PG_VERSION_STR, verstr_len))
 		goto error;
-	COMP_CRC32C(crc, &DATA_FILE_HEADER, sizeof(uint32));
-	filepos += written;
-
-	written = FileWrite(file, &DATA_FORMAT_VERSION, sizeof(uint32), filepos,
-						WAIT_EVENT_DATA_FILE_WRITE);
-	if (written != sizeof(uint32))
-		goto error;
-	COMP_CRC32C(crc, &DATA_FORMAT_VERSION, sizeof(uint32));
-	filepos += written;
-
-	written = FileWrite(file, &verstr_len, sizeof(uint32), filepos,
-						WAIT_EVENT_DATA_FILE_WRITE);
-	if (written != sizeof(uint32))
-		goto error;
-	COMP_CRC32C(crc, &verstr_len, sizeof(uint32));
-	filepos += written;
-
-	written = FileWrite(file, DATA_PG_VERSION_STR, verstr_len, filepos,
-						WAIT_EVENT_DATA_FILE_WRITE);
-	if (written != verstr_len)
-		goto error;
-	COMP_CRC32C(crc, DATA_PG_VERSION_STR, verstr_len);
-	filepos += written;
 
 	dshash_seq_init(&stat, store->htab, false);
 	scanning = true;
@@ -1966,30 +1992,14 @@ _flush_hash_table(PgtoStore *store, int elevel)
 		len = strlen(str);
 
 		/*
-		 * Write data into the file. It is more or less stable procedure:
-		 * We declare this extension has no support of dump/restore on different
-		 * hardware/OS platforms. So, it is safe.
+		 * The entry is written as it is in memory: the extension does not
+		 * support moving the file to another platform, see the
+		 * PG_VERSION_STR check on load.
 		 */
-		written = FileWrite(file, entry, sizeof(DSMOptimizerTrackerEntry),
-							filepos, WAIT_EVENT_DATA_FILE_WRITE);
-		if (written != sizeof(DSMOptimizerTrackerEntry))
+		if (!pgto_fwrite(&f, entry, sizeof(DSMOptimizerTrackerEntry)) ||
+			!pgto_fwrite(&f, &len, sizeof(uint32)) ||
+			!pgto_fwrite(&f, str, len))
 			goto error;
-		COMP_CRC32C(crc, entry, sizeof(DSMOptimizerTrackerEntry));
-		filepos += written;
-
-		written = FileWrite(file, &len, sizeof(uint32), filepos,
-							WAIT_EVENT_DATA_FILE_WRITE);
-		if (written != sizeof(uint32))
-			goto error;
-		COMP_CRC32C(crc, &len, sizeof(uint32));
-		filepos += written;
-
-		written = FileWrite(file, str, len, filepos,
-							WAIT_EVENT_DATA_FILE_WRITE);
-		if (written != len)
-			goto error;
-		COMP_CRC32C(crc, str, len);
-		filepos += written;
 
 		counter++;
 	}
@@ -1999,40 +2009,27 @@ _flush_hash_table(PgtoStore *store, int elevel)
 	/*
 	 * Write EOF marker entry: an entry with queryId=0 and dbOid=InvalidOid
 	 * signals end of records. This allows the reader to detect end of data
-	 * without knowing the record count upfront.
+	 * without knowing the record count upfront.  The actual record count
+	 * follows, for verification.
 	 */
 	memset(&eof_entry, 0, sizeof(DSMOptimizerTrackerEntry));
-
-	written = FileWrite(file, &eof_entry, sizeof(DSMOptimizerTrackerEntry),
-						filepos, WAIT_EVENT_DATA_FILE_WRITE);
-	if (written != sizeof(DSMOptimizerTrackerEntry))
+	if (!pgto_fwrite(&f, &eof_entry, sizeof(DSMOptimizerTrackerEntry)) ||
+		!pgto_fwrite(&f, &counter, sizeof(uint32)))
 		goto error;
-	COMP_CRC32C(crc, &eof_entry, sizeof(DSMOptimizerTrackerEntry));
-	filepos += written;
 
-	/* Write the actual record count after EOF marker for verification */
-	written = FileWrite(file, &counter, sizeof(uint32), filepos,
-						WAIT_EVENT_DATA_FILE_WRITE);
-	if (written != sizeof(uint32))
-		goto error;
-	COMP_CRC32C(crc, &counter, sizeof(uint32));
-	filepos += written;
-
-	/* Finalize CRC32C computation and write it to the file */
+	/* The checksum of everything above closes the file */
+	crc = f.crc;
 	FIN_CRC32C(crc);
-	written = FileWrite(file, &crc, sizeof(pg_crc32c), filepos,
-						WAIT_EVENT_DATA_FILE_WRITE);
-	if (written != sizeof(pg_crc32c))
+	if (!pgto_fwrite(&f, &crc, sizeof(pg_crc32c)))
 		goto error;
-	filepos += written;
 
 	/*
 	 * Sync the file to disk before making it visible via rename.
 	 * This ensures crash safety - data must be durable before directory update.
 	 */
-	if (FileSync(file, WAIT_EVENT_DATA_FILE_SYNC) != 0)
+	if (FileSync(f.fd, WAIT_EVENT_DATA_FILE_SYNC) != 0)
 		goto error;
-	FileClose(file);
+	FileClose(f.fd);
 
 	/*
 	 * A failed rename means nothing reached the file: report it as a failed
@@ -2056,7 +2053,7 @@ error:
 	/* Below ERROR nobody else would release the partition lock */
 	if (scanning)
 		dshash_seq_term(&stat);
-	FileClose(file);
+	FileClose(f.fd);
 	unlink(tmpfile);
 
 	errno = save_errno;
@@ -2089,11 +2086,10 @@ error:
  * failure path below reports the reason at WARNING, throws away whatever
  * fraction was loaded and continues with an empty hash table.
  */
-static uint32
+static void
 _load_hash_table(PgtoStore *store)
 {
-	File						file;
-	ssize_t						nbytes;
+	PgtoFile					f;
 	uint32						header;
 	int32						fmtver;
 	char					   *ver_str;
@@ -2103,17 +2099,17 @@ _load_hash_table(PgtoStore *store)
 	uint32						stored_nrecs;
 	uint32						counter = 0;
 	uint64						mem = 0;
-	off_t						filepos = 0;
 	pg_crc32c					crc;
 	pg_crc32c					stored_crc;
+	char						byte;
 	char						filename[MAXPGPATH];
 	dshash_table			   *htab = store->htab;
 	uint64						charged;
 
 	pgto_file_path(store->dbOid, false, filename);
 
-	file = PathNameOpenFile(filename, O_RDONLY | PG_BINARY);
-	if (file < 0)
+	f.fd = PathNameOpenFile(filename, O_RDONLY | PG_BINARY);
+	if (f.fd < 0)
 	{
 		if (errno != ENOENT)
 			ereport(WARNING,
@@ -2121,33 +2117,22 @@ _load_hash_table(PgtoStore *store)
 					 errmsg("[%s] could not open file \"%s\": %m",
 							EXTENSION_NAME, filename)));
 		/* Nothing to load */
-		return -1;
+		return;
 	}
+	f.pos = 0;
+	INIT_CRC32C(f.crc);
 
-	/* Initialize CRC32C checksum computation */
-	INIT_CRC32C(crc);
-
-	nbytes = FileRead(file, &header, sizeof(uint32), filepos,
-					  WAIT_EVENT_DATA_FILE_READ);
-	if (nbytes != sizeof(uint32))
+	if (!pgto_fread(&f, &header, sizeof(uint32)))
 		goto read_error;
 	if (header != DATA_FILE_HEADER)
 		goto data_header_error;
-	COMP_CRC32C(crc, &header, sizeof(uint32));
-	filepos += sizeof(uint32);
 
-	nbytes = FileRead(file, &fmtver, sizeof(uint32), filepos,
-					  WAIT_EVENT_DATA_FILE_READ);
-	if (nbytes != sizeof(uint32))
+	if (!pgto_fread(&f, &fmtver, sizeof(uint32)))
 		goto read_error;
 	if (fmtver != DATA_FORMAT_VERSION)
 		goto data_version_error;
-	COMP_CRC32C(crc, &fmtver, sizeof(uint32));
-	filepos += nbytes;
 
-	nbytes = FileRead(file, &verstr_len, sizeof(uint32), filepos,
-					  WAIT_EVENT_DATA_FILE_READ);
-	if (nbytes != sizeof(uint32))
+	if (!pgto_fread(&f, &verstr_len, sizeof(uint32)))
 		goto read_error;
 
 	/*
@@ -2157,14 +2142,9 @@ _load_hash_table(PgtoStore *store)
 	 */
 	if (verstr_len == 0 || verstr_len > 1024)
 		goto length_error;
-	COMP_CRC32C(crc, &verstr_len, sizeof(uint32));
-	filepos += nbytes;
 
 	ver_str = palloc0(verstr_len + 1);
-
-	nbytes = FileRead(file, ver_str, verstr_len, filepos,
-					  WAIT_EVENT_DATA_FILE_READ);
-	if (nbytes != verstr_len)
+	if (!pgto_fread(&f, ver_str, verstr_len))
 		goto read_error;
 	if (strcmp(ver_str, DATA_PG_VERSION_STR) != 0)
 	{
@@ -2179,9 +2159,7 @@ _load_hash_table(PgtoStore *store)
 		pfree(ver_str);
 		goto end;
 	}
-	COMP_CRC32C(crc, ver_str, verstr_len);
 	pfree(ver_str);
-	filepos += nbytes;
 
 	/*
 	 * Read records until we encounter the EOF marker entry (queryId=0 and
@@ -2194,13 +2172,8 @@ _load_hash_table(PgtoStore *store)
 		uint64	cost;
 		bool	found;
 
-		/* Read the entry header */
-		nbytes = FileRead(file, &disk_entry, sizeof(DSMOptimizerTrackerEntry),
-						  filepos, WAIT_EVENT_DATA_FILE_READ);
-		if (nbytes != sizeof(DSMOptimizerTrackerEntry))
+		if (!pgto_fread(&f, &disk_entry, sizeof(DSMOptimizerTrackerEntry)))
 			goto read_error;
-		COMP_CRC32C(crc, &disk_entry, sizeof(DSMOptimizerTrackerEntry));
-		filepos += nbytes;
 
 		/* Check for EOF marker: queryId=0 and dbOid=InvalidOid */
 		if (disk_entry.key.queryId == UINT64CONST(0) &&
@@ -2213,15 +2186,11 @@ _load_hash_table(PgtoStore *store)
 			goto data_corrupted_error;
 
 		/* Load query string */
-		nbytes = FileRead(file, &len, sizeof(uint32), filepos,
-						  WAIT_EVENT_DATA_FILE_READ);
-		if (nbytes != sizeof(uint32))
+		if (!pgto_fread(&f, &len, sizeof(uint32)))
 			goto read_error;
 		/* Bound the length before allocating: see verstr_len above */
 		if (len >= MaxAllocSize)
 			goto length_error;
-		COMP_CRC32C(crc, &len, sizeof(uint32));
-		filepos += nbytes;
 
 		/*
 		 * Reserve the record's charge before making room for it.  The budget
@@ -2265,15 +2234,12 @@ _load_hash_table(PgtoStore *store)
 			goto soft_failed_end;
 		}
 		str = (char *) dsa_get_address(area, disk_entry.query_ptr);
-		nbytes = FileRead(file, str, len, filepos, WAIT_EVENT_DATA_FILE_READ);
-		if (nbytes != len)
+		if (!pgto_fread(&f, str, len))
 		{
 			/* Not in the table yet, so clearing the table would not free it */
 			dsa_free(area, disk_entry.query_ptr);
 			goto read_error;
 		}
-		COMP_CRC32C(crc, str, len);
-		filepos += nbytes;
 
 		entry = dshash_find_or_insert(htab, &disk_entry.key, &found);
 		if (found)
@@ -2318,12 +2284,8 @@ _load_hash_table(PgtoStore *store)
 	}
 
 	/* Read stored record count for verification */
-	nbytes = FileRead(file, &stored_nrecs, sizeof(uint32), filepos,
-					  WAIT_EVENT_DATA_FILE_READ);
-	if (nbytes != sizeof(uint32))
+	if (!pgto_fread(&f, &stored_nrecs, sizeof(uint32)))
 		goto read_error;
-	COMP_CRC32C(crc, &stored_nrecs, sizeof(uint32));
-	filepos += nbytes;
 
 	/* Verify record count matches */
 	if (counter != stored_nrecs)
@@ -2341,13 +2303,11 @@ _load_hash_table(PgtoStore *store)
 	 * Finalize CRC computation and verify against stored checksum.
 	 * This detects any corruption from disk errors, partial writes, or bit flips.
 	 */
+	crc = f.crc;
 	FIN_CRC32C(crc);
 
-	nbytes = FileRead(file, &stored_crc, sizeof(pg_crc32c), filepos,
-					  WAIT_EVENT_DATA_FILE_READ);
-	if (nbytes != sizeof(pg_crc32c))
+	if (!pgto_fread(&f, &stored_crc, sizeof(pg_crc32c)))
 		goto crc_read_error;
-	filepos += nbytes;
 
 	if (!EQ_CRC32C(crc, stored_crc))
 	{
@@ -2361,8 +2321,7 @@ _load_hash_table(PgtoStore *store)
 	}
 
 	/* Verify we're at EOF - no extra data after the checksum. */
-	nbytes = FileRead(file, &disk_entry, 1, filepos, WAIT_EVENT_DATA_FILE_READ);
-	if (nbytes == 1)
+	if (pgto_fread(&f, &byte, 1))
 	{
 		ereport(WARNING,
 				(errcode(ERRCODE_DATA_CORRUPTED),
@@ -2371,7 +2330,7 @@ _load_hash_table(PgtoStore *store)
 		goto soft_failed_end;
 	}
 
-	FileClose(file);
+	FileClose(f.fd);
 
 	/*
 	 * The memory has been charged record by record; count the entries now.
@@ -2380,7 +2339,7 @@ _load_hash_table(PgtoStore *store)
 	pg_atomic_fetch_add_u32(&root->htab_counter, counter);
 	elog(LOG, "[%s] %u records loaded from file \"%s\"",
 		 EXTENSION_NAME, counter, filename);
-	return counter;
+	return;
 
 /*
  * Failure exits.  Everything lands at WARNING: an unusable statistics file
@@ -2441,10 +2400,7 @@ soft_failed_end:
 	if (mem > 0)
 		pg_atomic_fetch_sub_u64(&budget->mem, mem);
 end:
-	if (file >= 0)
-		FileClose(file);
-
-	return -1;
+	FileClose(f.fd);
 }
 
 /*
