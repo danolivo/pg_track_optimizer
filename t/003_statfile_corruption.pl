@@ -80,10 +80,10 @@ $node->stop;
 #   uint32 verstr_len (4 bytes)
 #   char[] version string (variable)
 #   For each entry:
-#     DSMOptimizerTrackerEntry structure
+#     PgtoEntry structure
 #     uint32 query_len
 #     char[] query_text (query_len bytes)
-#   EOF marker (DSMOptimizerTrackerEntry with zeros)
+#   EOF marker (PgtoEntry with zeros)
 #   uint32 counter (record count)
 #   pg_crc32c checksum (4 bytes at end)
 #

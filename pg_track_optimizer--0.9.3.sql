@@ -335,12 +335,12 @@ COMMENT ON VIEW pg_track_optimizer IS 'query tracking data for current database'
 
 CREATE FUNCTION pg_track_optimizer_flush()
 RETURNS integer
-AS 'MODULE_PATHNAME', 'to_flush'
+AS 'MODULE_PATHNAME', 'pg_track_optimizer_flush'
 LANGUAGE C STRICT VOLATILE;
 
 CREATE FUNCTION pg_track_optimizer_reset()
 RETURNS integer
-AS 'MODULE_PATHNAME', 'to_reset'
+AS 'MODULE_PATHNAME', 'pg_track_optimizer_reset'
 LANGUAGE C STRICT VOLATILE;
 
 /*

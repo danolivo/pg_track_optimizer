@@ -68,7 +68,7 @@ PG_MODULE_MAGIC_EXT(
 /*
  * Version of the data layout - of BOTH the statistics file format and the
  * shared memory structures (PgtoRoot, PgtoDirEntry, PgtoDbState and
- * DSMOptimizerTrackerEntry).  Bump it on any change to any of them.
+ * PgtoEntry).  Bump it on any change to any of them.
  *
  * The version is part of the name of the root DSM segment and of every
  * statistics file, so code of one version never meets data of another: after
@@ -223,7 +223,7 @@ typedef struct PgtoStore
  * Contains both per-execution snapshots (overwritten each time) and
  * cumulative statistics (accumulated across all executions).
  */
-typedef struct DSMOptimizerTrackerEntry
+typedef struct PgtoEntry
 {
 	/*
 	 * Hash key.  Every database has a table of its own, so the query id is
@@ -264,7 +264,7 @@ typedef struct DSMOptimizerTrackerEntry
 	 * acquire/release provides the required memory barriers.
 	 */
 	dsa_pointer				query_ptr;			/* Pointer to query text in shared memory */
-} DSMOptimizerTrackerEntry;
+} PgtoEntry;
 
 /*
  * The tranche of the partition locks is allocated at runtime, when the root
@@ -273,7 +273,7 @@ typedef struct DSMOptimizerTrackerEntry
  */
 static dshash_parameters dsh_params = {
 	sizeof(uint64),
-	sizeof(DSMOptimizerTrackerEntry),
+	sizeof(PgtoEntry),
 	dshash_memcmp,
 	dshash_memhash,
 	dshash_memcpy,
@@ -315,7 +315,7 @@ static ExecutorStart_hook_type prev_ExecutorStart = NULL;
 static ExecutorEnd_hook_type prev_ExecutorEnd = NULL;
 static ProcessUtility_hook_type prev_ProcessUtility = NULL;
 
-static void track_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
+static void pgto_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 								  bool readOnlyTree,
 								  ProcessUtilityContext context, ParamListInfo params,
 								  QueryEnvironment *queryEnv, DestReceiver *dest,
@@ -334,7 +334,7 @@ typedef enum
 	TRACK_MODE_DISABLED,
 } TrackMode;
 
-static const struct config_enum_entry format_options[] = {
+static const struct config_enum_entry mode_options[] = {
 	{"normal", TRACK_MODE_NORMAL, false},
 	{"forced", TRACK_MODE_FORCED, false},
 	{"disabled", TRACK_MODE_DISABLED, false},
@@ -408,17 +408,17 @@ effort_instrument_options(void)
 
 void _PG_init(void);
 
-static void _load_hash_table(PgtoStore *store);
-/* _flush_hash_table() result when the write failed below ERROR level */
+static void pgto_store_load(PgtoStore *store);
+/* pgto_store_write() result when the write failed below ERROR level */
 #define PGTO_FLUSH_FAILED	PG_UINT32_MAX
 
-static uint32 _flush_hash_table(PgtoStore *store, int elevel);
+static uint32 pgto_store_write(PgtoStore *store, int elevel);
 static uint32 pgto_store_flush(PgtoStore *store, bool conditional,
 							   int elevel, bool *skipped);
-static void pto_before_shmem_exit(int code, Datum arg);
+static void pgto_before_shmem_exit(int code, Datum arg);
 
 static inline bool
-track_optimizer_enabled(QueryDesc *queryDesc, int eflags)
+pgto_tracking_enabled(QueryDesc *queryDesc, int eflags)
 {
 	if (IsQueryIdEnabled() && !IsParallelWorker() &&
 		queryDesc->plannedstmt->utilityStmt == NULL &&
@@ -548,7 +548,7 @@ pgto_init_root(PGTO_DSM_INIT_ARGS)
 	state->root_size = sizeof(PgtoRoot);
 	state->dirent_size = sizeof(PgtoDirEntry);
 	state->dbstate_size = sizeof(PgtoDbState);
-	state->entry_size = sizeof(DSMOptimizerTrackerEntry);
+	state->entry_size = sizeof(PgtoEntry);
 
 }
 
@@ -583,7 +583,7 @@ pgto_attach_root(void)
 		if (root->root_size != sizeof(PgtoRoot) ||
 			root->dirent_size != sizeof(PgtoDirEntry) ||
 			root->dbstate_size != sizeof(PgtoDbState) ||
-			root->entry_size != sizeof(DSMOptimizerTrackerEntry))
+			root->entry_size != sizeof(PgtoEntry))
 			ereport(ERROR,
 					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 					 errmsg("[%s] shared memory segment \"%s\" has an unexpected layout",
@@ -614,7 +614,7 @@ static void
 pgto_table_clear_unpublished(dshash_table *htab)
 {
 	dshash_seq_status			stat;
-	DSMOptimizerTrackerEntry   *entry;
+	PgtoEntry   *entry;
 
 	dshash_seq_init(&stat, htab, true);
 	while ((entry = dshash_seq_next(&stat)) != NULL)
@@ -721,7 +721,7 @@ pgto_store_open(Oid dbOid, bool create, PgtoStore *store)
 	PG_TRY();
 	{
 		/* Failures inside are soft: they leave the table empty */
-		_load_hash_table(&tmp);
+		pgto_store_load(&tmp);
 	}
 	PG_CATCH();
 	{
@@ -852,12 +852,12 @@ pgto_store_iter_next(PgtoStoreIter *it)
 
 /*
  * dshash_seq_next() that skips the entries whose initialization did not
- * complete: see query_ptr of DSMOptimizerTrackerEntry.
+ * complete: see query_ptr of PgtoEntry.
  */
-static DSMOptimizerTrackerEntry *
+static PgtoEntry *
 pgto_seq_next_complete(dshash_seq_status *stat)
 {
-	DSMOptimizerTrackerEntry   *entry;
+	PgtoEntry   *entry;
 
 	while ((entry = dshash_seq_next(stat)) != NULL)
 	{
@@ -925,7 +925,7 @@ pgto_store_drop(Oid dbOid)
  * is connected to.
  */
 static void
-track_attach_shmem(void)
+pgto_attach_shmem(void)
 {
 	MemoryContext	mctx;
 
@@ -950,7 +950,7 @@ track_attach_shmem(void)
 	 */
 	if (!exit_callback_registered)
 	{
-		before_shmem_exit(pto_before_shmem_exit, (Datum) 0);
+		before_shmem_exit(pgto_before_shmem_exit, (Datum) 0);
 		exit_callback_registered = true;
 	}
 }
@@ -960,11 +960,11 @@ track_attach_shmem(void)
  * executor sets up its plan state.
  */
 static void
-explain_ExecutorStart(QueryDesc *queryDesc, int eflags)
+pgto_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
-	track_attach_shmem();
+	pgto_attach_shmem();
 
-	if (track_optimizer_enabled(queryDesc, eflags))
+	if (pgto_tracking_enabled(queryDesc, eflags))
 	{
 		queryDesc->instrument_options |= effort_instrument_options();
 #if PG_VERSION_NUM >= 190000
@@ -985,7 +985,7 @@ explain_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	else
 		standard_ExecutorStart(queryDesc, eflags);
 
-	if (!track_optimizer_enabled(queryDesc, eflags))
+	if (!pgto_tracking_enabled(queryDesc, eflags))
 		return;
 
 #if PG_VERSION_NUM < 190000
@@ -1009,7 +1009,7 @@ explain_ExecutorStart(QueryDesc *queryDesc, int eflags)
  * log, the way auto_explain does.
  */
 static void
-_explain_statement(QueryDesc *queryDesc, double normalized_error)
+pgto_explain_statement(QueryDesc *queryDesc, double normalized_error)
 {
 	ExplainState   *es = NewExplainState();
 	double			msec;
@@ -1070,7 +1070,7 @@ memory_limit(void)
 static inline uint64
 entry_memory_cost(Size len)
 {
-	return (uint64) MAXALIGN(sizeof(DSMOptimizerTrackerEntry)) +
+	return (uint64) MAXALIGN(sizeof(PgtoEntry)) +
 		MAXALIGN(len + 1);
 }
 
@@ -1133,9 +1133,9 @@ entry_release(uint64 cost)
  * or the memory budget has no room for a new entry.
  */
 static void
-store_data(QueryDesc *queryDesc, PlanErrorResult *res)
+pgto_store_execution(QueryDesc *queryDesc, PlanErrorResult *res)
 {
-	DSMOptimizerTrackerEntry   *entry;
+	PgtoEntry   *entry;
 	uint64						key;
 	bool						found;
 	size_t						querylen = -2;
@@ -1264,7 +1264,7 @@ store_data(QueryDesc *queryDesc, PlanErrorResult *res)
 		 * Global accounting after the entry-local state is complete: an
 		 * incomplete leftover was never counted, so completing it (fresh or
 		 * rebuilt) counts it exactly once.  The charge is derived from the
-		 * text length, the same way reset_htab() derives the release.
+		 * text length, the same way pgto_store_reset() derives the release.
 		 */
 		entry_charge(entry_memory_cost(querylen));
 	}
@@ -1304,14 +1304,14 @@ store_data(QueryDesc *queryDesc, PlanErrorResult *res)
 }
 
 static void
-track_ExecutorEnd(QueryDesc *queryDesc)
+pgto_ExecutorEnd(QueryDesc *queryDesc)
 {
 	MemoryContext			oldcxt;
 	PlanErrorResult			res;
 
-	track_attach_shmem();
+	pgto_attach_shmem();
 	if (!pgto_query_instr_present(queryDesc) ||
-		!track_optimizer_enabled(queryDesc, queryDesc->estate->es_top_eflags) ||
+		!pgto_tracking_enabled(queryDesc, queryDesc->estate->es_top_eflags) ||
 		queryDesc->plannedstmt->queryId == 0)
 		/*
 		 * Just to remember: a stranger extension can decide somewhere in the
@@ -1320,7 +1320,7 @@ track_ExecutorEnd(QueryDesc *queryDesc)
 		 */
 		goto end;
 
-	/* explain_ExecutorStart() requested at least row counts for the plan */
+	/* pgto_ExecutorStart() requested at least row counts for the plan */
 	Assert(queryDesc->planstate->instrument &&
 		   queryDesc->instrument_options & INSTRUMENT_ROWS);
 
@@ -1360,8 +1360,8 @@ track_ExecutorEnd(QueryDesc *queryDesc)
 		 * Store data in the hash table and/or print it to the log. Decision on what
 		 * to do each routine makes individually.
 		 */
-		store_data(queryDesc, &res);
-		_explain_statement(queryDesc, res.metric[PGTO_AVG_ERROR]);
+		pgto_store_execution(queryDesc, &res);
+		pgto_explain_statement(queryDesc, res.metric[PGTO_AVG_ERROR]);
 	}
 
 	MemoryContextSwitchTo(oldcxt);
@@ -1387,7 +1387,7 @@ _PG_init(void)
 							 NULL,
 							 &track_mode,
 							 TRACK_MODE_DISABLED,
-							 format_options,
+							 mode_options,
 							 PGC_SUSET,
 							 0,
 							 NULL,
@@ -1468,15 +1468,15 @@ _PG_init(void)
 	MarkGUCPrefixReserved("pg_track_optimizer");
 
 	prev_ExecutorStart = ExecutorStart_hook;
-	ExecutorStart_hook = explain_ExecutorStart;
+	ExecutorStart_hook = pgto_ExecutorStart;
 	prev_ExecutorEnd = ExecutorEnd_hook;
-	ExecutorEnd_hook = track_ExecutorEnd;
+	ExecutorEnd_hook = pgto_ExecutorEnd;
 	prev_ProcessUtility = ProcessUtility_hook;
-	ProcessUtility_hook = track_ProcessUtility;
+	ProcessUtility_hook = pgto_ProcessUtility;
 
 	/*
 	 * NB: the on-exit flush callback is registered per backend in
-	 * track_attach_shmem(), not here - _PG_init() may be running in the
+	 * pgto_attach_shmem(), not here - _PG_init() may be running in the
 	 * postmaster, whose exit-callback list does not propagate to children.
 	 */
 }
@@ -1489,7 +1489,7 @@ _PG_init(void)
 
 PG_FUNCTION_INFO_V1(pg_track_optimizer);
 PG_FUNCTION_INFO_V1(pg_track_optimizer_status);
-PG_FUNCTION_INFO_V1(to_reset);
+PG_FUNCTION_INFO_V1(pg_track_optimizer_reset);
 
 /*
  * Return the current status of the extension.
@@ -1508,7 +1508,7 @@ pg_track_optimizer_status(PG_FUNCTION_ARGS)
 	List	   *states;
 	ListCell   *lc;
 
-	track_attach_shmem();
+	pgto_attach_shmem();
 
 	/* Get current mode as string */
 	switch (track_mode)
@@ -1598,7 +1598,7 @@ pgto_store_report(PgtoStore *store, ReturnSetInfo *rsinfo)
 	Datum						values[DATATBL_NCOLS];
 	bool						nulls[DATATBL_NCOLS];
 	dshash_seq_status			stat;
-	DSMOptimizerTrackerEntry   *entry;
+	PgtoEntry   *entry;
 
 	memset(nulls, 0, sizeof(nulls));
 
@@ -1643,7 +1643,7 @@ pg_track_optimizer(PG_FUNCTION_ARGS)
 {
 	ReturnSetInfo  *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 
-	track_attach_shmem();
+	pgto_attach_shmem();
 
 	InitMaterializedSRF(fcinfo, 0);
 
@@ -1706,13 +1706,13 @@ pg_track_optimizer(PG_FUNCTION_ARGS)
  * other backend can be left holding a pointer to a destroyed table.
  */
 static uint32
-reset_htab(void)
+pgto_store_reset(void)
 {
 	dshash_seq_status			stat;
-	DSMOptimizerTrackerEntry   *entry;
+	PgtoEntry   *entry;
 	uint32						counter = 0;
 
-	track_attach_shmem();
+	pgto_attach_shmem();
 	if (mystore.htab == NULL)
 		return 0;
 
@@ -1729,7 +1729,7 @@ reset_htab(void)
 		{
 			const char *str = dsa_get_address(area, entry->query_ptr);
 
-			/* Release exactly what store_data() charged for this entry */
+			/* Release exactly what pgto_store_execution() charged for this entry */
 			uint64		cost = entry_memory_cost(strlen(str));
 
 			Assert(entry->queryId != UINT64CONST(0));
@@ -1772,13 +1772,13 @@ reset_htab(void)
  * install script, and the DBA may delegate the privilege with GRANT.
  */
 Datum
-to_reset(PG_FUNCTION_ARGS)
+pg_track_optimizer_reset(PG_FUNCTION_ARGS)
 {
-	PG_RETURN_UINT32(reset_htab());
+	PG_RETURN_UINT32(pgto_store_reset());
 }
 
 /*
- * track_ProcessUtility
+ * pgto_ProcessUtility
  *		Notice a successful DROP DATABASE and forget this extension's data
  *		for it (see pgto_store_drop()).
  *
@@ -1800,7 +1800,7 @@ to_reset(PG_FUNCTION_ARGS)
  *		shrink, not a new one.
  */
 static void
-track_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
+pgto_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 					  bool readOnlyTree,
 					  ProcessUtilityContext context, ParamListInfo params,
 					  QueryEnvironment *queryEnv, DestReceiver *dest,
@@ -1845,7 +1845,7 @@ track_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
  *
  * -------------------------------------------------------------------------- */
 
-PG_FUNCTION_INFO_V1(to_flush);
+PG_FUNCTION_INFO_V1(pg_track_optimizer_flush);
 
 static const uint32 DATA_FILE_HEADER	= 12354678;
 static const uint32 DATA_FORMAT_VERSION = PGTO_DATA_VERSION;
@@ -1933,11 +1933,11 @@ pgto_fread(PgtoFile *f, void *buf, size_t len)
  * The caller holds the store's flush lock.
  */
 static uint32
-_flush_hash_table(PgtoStore *store, int elevel)
+pgto_store_write(PgtoStore *store, int elevel)
 {
 	dshash_seq_status			stat;
-	DSMOptimizerTrackerEntry   *entry;
-	DSMOptimizerTrackerEntry	eof_entry;
+	PgtoEntry   *entry;
+	PgtoEntry	eof_entry;
 	char						tmpfile[MAXPGPATH];
 	char						filename[MAXPGPATH];
 	PgtoFile					f;
@@ -1989,7 +1989,7 @@ _flush_hash_table(PgtoStore *store, int elevel)
 		 * support moving the file to another platform, see the
 		 * PG_VERSION_STR check on load.
 		 */
-		if (!pgto_fwrite(&f, entry, sizeof(DSMOptimizerTrackerEntry)) ||
+		if (!pgto_fwrite(&f, entry, sizeof(PgtoEntry)) ||
 			!pgto_fwrite(&f, &len, sizeof(uint32)) ||
 			!pgto_fwrite(&f, str, len))
 			goto error;
@@ -2005,8 +2005,8 @@ _flush_hash_table(PgtoStore *store, int elevel)
 	 * without knowing the record count upfront.  The actual record count
 	 * follows, for verification.
 	 */
-	memset(&eof_entry, 0, sizeof(DSMOptimizerTrackerEntry));
-	if (!pgto_fwrite(&f, &eof_entry, sizeof(DSMOptimizerTrackerEntry)) ||
+	memset(&eof_entry, 0, sizeof(PgtoEntry));
+	if (!pgto_fwrite(&f, &eof_entry, sizeof(PgtoEntry)) ||
 		!pgto_fwrite(&f, &counter, sizeof(uint32)))
 		goto error;
 
@@ -2080,15 +2080,15 @@ error:
  * fraction was loaded and continues with an empty hash table.
  */
 static void
-_load_hash_table(PgtoStore *store)
+pgto_store_load(PgtoStore *store)
 {
 	PgtoFile					f;
 	uint32						header;
 	int32						fmtver;
 	char					   *ver_str;
 	uint32						verstr_len;
-	DSMOptimizerTrackerEntry	disk_entry;
-	DSMOptimizerTrackerEntry   *entry;
+	PgtoEntry	disk_entry;
+	PgtoEntry   *entry;
 	uint32						stored_nrecs;
 	uint32						counter = 0;
 	uint64						mem = 0;
@@ -2163,7 +2163,7 @@ _load_hash_table(PgtoStore *store)
 		bool		found;
 		dsa_pointer	query_ptr;
 
-		if (!pgto_fread(&f, &disk_entry, sizeof(DSMOptimizerTrackerEntry)))
+		if (!pgto_fread(&f, &disk_entry, sizeof(PgtoEntry)))
 			goto read_error;
 
 		/* Check for EOF marker */
@@ -2241,7 +2241,7 @@ _load_hash_table(PgtoStore *store)
 
 		/*
 		 * Copy the record in one go with the entry still marked incomplete,
-		 * then publish it, exactly as in store_data(): keep that store last.
+		 * then publish it, exactly as in pgto_store_execution(): keep that store last.
 		 */
 		query_ptr = disk_entry.query_ptr;
 		disk_entry.query_ptr = InvalidDsaPointer;
@@ -2372,7 +2372,7 @@ end:
  * report that through 'skipped'.  A database dropped meanwhile is never
  * written: see pgto_store_drop().
  *
- * Failures are reported at 'elevel'; see _flush_hash_table().  Either way a
+ * Failures are reported at 'elevel'; see pgto_store_write().  Either way a
  * failed write leaves the database marked as not synced.
  *
  * Returns the number of records written.
@@ -2410,7 +2410,7 @@ pgto_store_flush(PgtoStore *store, bool conditional, int elevel,
 		pg_atomic_write_u32(&store->state->need_syncing, 0);
 		PG_TRY();
 		{
-			counter = _flush_hash_table(store, elevel);
+			counter = pgto_store_write(store, elevel);
 		}
 		PG_CATCH();
 		{
@@ -2449,13 +2449,13 @@ pgto_store_flush(PgtoStore *store, bool conditional, int elevel,
  * install script, and the DBA may delegate the privilege with GRANT.
  */
 Datum
-to_flush(PG_FUNCTION_ARGS)
+pg_track_optimizer_flush(PG_FUNCTION_ARGS)
 {
 	uint32			counter = 0;
 	PgtoStoreIter	it;
 	PgtoStore	   *store;
 
-	track_attach_shmem();
+	pgto_attach_shmem();
 
 	pgto_store_iter_init(&it);
 	while ((store = pgto_store_iter_next(&it)) != NULL)
@@ -2465,7 +2465,7 @@ to_flush(PG_FUNCTION_ARGS)
 }
 
 static void
-pto_before_shmem_exit(int code, Datum arg)
+pgto_before_shmem_exit(int code, Datum arg)
 {
 	bool			skipped = false;
 
