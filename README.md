@@ -499,8 +499,9 @@ LIMIT 10;
 The view shows the current database.  The function underneath it,
 `pg_track_optimizer(db oid DEFAULT NULL)`, returns the raw `rstats` columns
 with a `dboid` column: of one database if given its OID, of every database
-if called without an argument.  The view reads only the current database's
-table.
+if called without an argument.  Either way, a database shows up once it has
+been touched since the server start: its file is loaded at that moment.
+The view reads only the current database's table.
 
 ### Column Descriptions
 
