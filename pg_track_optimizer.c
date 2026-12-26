@@ -806,6 +806,72 @@ pgto_collect_states(void)
 }
 
 /*
+ * Iteration over the stores of every database of this layout version:
+ *
+ *		PgtoStoreIter	it;
+ *		PgtoStore	   *store;
+ *
+ *		pgto_store_iter_init(&it);
+ *		while ((store = pgto_store_iter_next(&it)) != NULL)
+ *			...
+ *
+ * Each store is closed when the next one is asked for; the loop must run to
+ * its end, or an error must abort the transaction.
+ */
+typedef struct PgtoStoreIter
+{
+	List	   *states;
+	int			next;
+	PgtoStore	store;
+} PgtoStoreIter;
+
+static void
+pgto_store_iter_init(PgtoStoreIter *it)
+{
+	it->states = pgto_collect_states();
+	it->next = 0;
+	memset(&it->store, 0, sizeof(PgtoStore));
+}
+
+static PgtoStore *
+pgto_store_iter_next(PgtoStoreIter *it)
+{
+	pgto_store_close(&it->store);
+
+	if (it->next >= list_length(it->states))
+	{
+		list_free(it->states);
+		it->states = NIL;
+		return NULL;
+	}
+
+	pgto_store_for_state((PgtoDbState *) list_nth(it->states, it->next++),
+						 &it->store);
+	return &it->store;
+}
+
+/*
+ * dshash_seq_next() that skips the entries whose initialization did not
+ * complete: see query_ptr of DSMOptimizerTrackerEntry.
+ */
+static DSMOptimizerTrackerEntry *
+pgto_seq_next_complete(dshash_seq_status *stat)
+{
+	DSMOptimizerTrackerEntry   *entry;
+
+	while ((entry = dshash_seq_next(stat)) != NULL)
+	{
+		if (DsaPointerIsValid(entry->query_ptr))
+		{
+			Assert(entry->queryId != UINT64CONST(0));
+			return entry;
+		}
+	}
+
+	return NULL;
+}
+
+/*
  * Forget a database that DROP DATABASE has just removed: delete its directory
  * entry, so that a database reusing the OID starts from scratch instead of
  * inheriting stale statistics, and unlink its file, so that the data does not
@@ -1524,7 +1590,48 @@ pg_track_optimizer_status(PG_FUNCTION_ARGS)
 }
 
 /*
- * Return all tracked query statistics of every database.
+ * Put every complete entry of a store into the SRF's tuplestore.
+ */
+static void
+pgto_store_report(PgtoStore *store, ReturnSetInfo *rsinfo)
+{
+	Datum						values[DATATBL_NCOLS];
+	bool						nulls[DATATBL_NCOLS];
+	dshash_seq_status			stat;
+	DSMOptimizerTrackerEntry   *entry;
+
+	memset(nulls, 0, sizeof(nulls));
+
+	dshash_seq_init(&stat, store->htab, false);
+	while ((entry = pgto_seq_next_complete(&stat)) != NULL)
+	{
+		int		i = 0;
+
+		CHECK_FOR_INTERRUPTS();
+
+		values[i++] = ObjectIdGetDatum(store->dbOid);
+		values[i++] = Int64GetDatum(entry->queryId);
+		values[i++] = CStringGetTextDatum((char *) dsa_get_address(area,
+															entry->query_ptr));
+
+		/* Cumulative statistics, in the order of PgtoMetric */
+		for (int m = 0; m < PGTO_NMETRICS; m++)
+			values[i++] = RStatsPGetDatum(&entry->metrics[m]);
+
+		values[i++] = Int32GetDatum(entry->evaluated_nodes);
+		values[i++] = Int32GetDatum(entry->plan_nodes);
+		values[i++] = Int64GetDatum(entry->nexecs);
+
+		Assert(i == DATATBL_NCOLS);
+		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+	}
+	dshash_seq_term(&stat);
+}
+
+/*
+ * Return the tracked query statistics of one database, or of every database
+ * if the argument is NULL.  The pg_track_optimizer view passes the current
+ * database, so that only its table is read.
  *
  * This exposes query texts of all users and databases, so EXECUTE is revoked
  * from PUBLIC in the install script; the DBA delegates access with GRANT.
@@ -1534,11 +1641,7 @@ pg_track_optimizer_status(PG_FUNCTION_ARGS)
 Datum
 pg_track_optimizer(PG_FUNCTION_ARGS)
 {
-	ReturnSetInfo			   *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
-	Datum						values[DATATBL_NCOLS];
-	bool						nulls[DATATBL_NCOLS];
-	List					   *states;
-	ListCell				   *lc;
+	ReturnSetInfo  *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 
 	track_attach_shmem();
 
@@ -1558,53 +1661,28 @@ pg_track_optimizer(PG_FUNCTION_ARGS)
 						DATATBL_NCOLS),
 				 errhint("Recreate the extension with DROP EXTENSION and CREATE EXTENSION.")));
 
-	states = pgto_collect_states();
-	foreach(lc, states)
+	if (PG_NARGS() == 0 || PG_ARGISNULL(0))
 	{
-		PgtoStore					store;
-		dshash_seq_status			stat;
-		DSMOptimizerTrackerEntry   *entry;
+		PgtoStoreIter	it;
+		PgtoStore	   *store;
 
-		pgto_store_for_state((PgtoDbState *) lfirst(lc), &store);
-
-		dshash_seq_init(&stat, store.htab, false);
-		while ((entry = dshash_seq_next(&stat)) != NULL)
-		{
-			int		i = 0;
-			char   *str;
-
-			CHECK_FOR_INTERRUPTS();
-
-			/* Skip entries whose initialization did not complete */
-			if (!DsaPointerIsValid(entry->query_ptr))
-				continue;
-
-			Assert(entry->queryId != UINT64CONST(0));
-
-			memset(nulls, 0, DATATBL_NCOLS);
-			values[i++] = ObjectIdGetDatum(store.dbOid);
-			values[i++] = Int64GetDatum(entry->queryId);
-
-			/* Query string (validity established by the skip above) */
-			str = (char *) dsa_get_address(area, entry->query_ptr);
-			values[i++] = CStringGetTextDatum(str);
-
-			/* Cumulative statistics, in the order of PgtoMetric */
-			for (int m = 0; m < PGTO_NMETRICS; m++)
-				values[i++] = RStatsPGetDatum(&entry->metrics[m]);
-
-			values[i++] = Int32GetDatum(entry->evaluated_nodes);
-			values[i++] = Int32GetDatum(entry->plan_nodes);
-			values[i++] = Int64GetDatum(entry->nexecs);
-
-			tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
-			Assert(i == DATATBL_NCOLS);
-		}
-		dshash_seq_term(&stat);
-
-		pgto_store_close(&store);
+		pgto_store_iter_init(&it);
+		while ((store = pgto_store_iter_next(&it)) != NULL)
+			pgto_store_report(store, rsinfo);
 	}
-	list_free(states);
+	else
+	{
+		Oid			dbOid = PG_GETARG_OID(0);
+		PgtoStore	store;
+
+		if (OidIsValid(dbOid) && dbOid == mystore.dbOid)
+			pgto_store_report(&mystore, rsinfo);
+		else if (OidIsValid(dbOid) && pgto_store_open(dbOid, false, &store))
+		{
+			pgto_store_report(&store, rsinfo);
+			pgto_store_close(&store);
+		}
+	}
 
 	return (Datum) 0;
 }
@@ -1893,20 +1971,15 @@ _flush_hash_table(PgtoStore *store, int elevel)
 		!pgto_fwrite(&f, DATA_PG_VERSION_STR, verstr_len))
 		goto error;
 
+	/* Never persist entries whose initialization did not complete */
 	dshash_seq_init(&stat, store->htab, false);
 	scanning = true;
-	while ((entry = dshash_seq_next(&stat)) != NULL)
+	while ((entry = pgto_seq_next_complete(&stat)) != NULL)
 	{
 		char   *str;
 		uint32	len;
 
 		CHECK_FOR_INTERRUPTS();
-
-		/* Never persist entries whose initialization did not complete */
-		if (!DsaPointerIsValid(entry->query_ptr))
-			continue;
-
-		Assert(entry->queryId != UINT64CONST(0));
 
 		str = (char *) dsa_get_address(area, entry->query_ptr);
 		len = strlen(str);
@@ -2378,22 +2451,15 @@ pgto_store_flush(PgtoStore *store, bool conditional, int elevel,
 Datum
 to_flush(PG_FUNCTION_ARGS)
 {
-	uint32		counter = 0;
-	List	   *states;
-	ListCell   *lc;
+	uint32			counter = 0;
+	PgtoStoreIter	it;
+	PgtoStore	   *store;
 
 	track_attach_shmem();
 
-	states = pgto_collect_states();
-	foreach(lc, states)
-	{
-		PgtoStore	store;
-
-		pgto_store_for_state((PgtoDbState *) lfirst(lc), &store);
-		counter += pgto_store_flush(&store, false, ERROR, NULL);
-		pgto_store_close(&store);
-	}
-	list_free(states);
+	pgto_store_iter_init(&it);
+	while ((store = pgto_store_iter_next(&it)) != NULL)
+		counter += pgto_store_flush(store, false, ERROR, NULL);
 
 	PG_RETURN_UINT32(counter);
 }

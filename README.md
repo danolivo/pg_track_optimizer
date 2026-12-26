@@ -255,7 +255,7 @@ instead of returning data.
 - Query texts and statistics are readable by superusers only by default;
   the status view stays open to everyone.  To delegate:
   ```sql
-  GRANT EXECUTE ON FUNCTION pgto.pg_track_optimizer() TO monitoring;
+  GRANT EXECUTE ON FUNCTION pgto.pg_track_optimizer(oid) TO monitoring;
   GRANT SELECT ON pgto.pg_track_optimizer TO monitoring;
   ```
 - View columns: `lf_*` (scan filter factor) is renamed to `sf_*`, and new
@@ -263,6 +263,9 @@ instead of returning data.
 - `pg_track_optimizer_status` reports `entries`, `mem_used` and `dsa_size`
   instead of `entries_left`.
 - `pg_track_optimizer_reset()` clears the calling database only.
+- `pg_track_optimizer()` takes an optional database OID and returns every
+  database without it, as before; `GRANT`/`REVOKE` name it
+  `pg_track_optimizer(oid)`.
 - The casts from `numeric`, `integer` and `double precision` to `rstats` are
   assignment casts, no longer implicit: as implicit casts they made plain
   `numeric + integer` ambiguous in every database that had the extension.
@@ -492,6 +495,12 @@ LIMIT 10;
  42387612345 | SELECT * FROM orders WHERE customer_id = $1      |    4.23 |   152.34 |    28456 |               5 |          7 |    142
  98765432109 | SELECT COUNT(*) FROM products WHERE category...  |    3.87 |    23.41 |     5632 |               3 |          4 |     23
 ```
+
+The view shows the current database.  The function underneath it,
+`pg_track_optimizer(db oid DEFAULT NULL)`, returns the raw `rstats` columns
+with a `dboid` column: of one database if given its OID, of every database
+if called without an argument.  The view reads only the current database's
+table.
 
 ### Column Descriptions
 

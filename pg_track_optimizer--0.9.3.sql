@@ -226,7 +226,12 @@ COMMENT ON OPERATOR <-> (rstats, rstats) IS
  *
  * ****************************************************************************/
 
+/*
+ * pg_track_optimizer - the tracked statistics of one database, or of every
+ * database when db is NULL (the default).  Not STRICT on purpose.
+ */
 CREATE FUNCTION pg_track_optimizer(
+	db					Oid DEFAULT NULL,
 	OUT dboid			Oid,
 	OUT queryid			bigint,
 	OUT query           text,
@@ -249,11 +254,11 @@ CREATE FUNCTION pg_track_optimizer(
 )
 RETURNS setof record
 AS 'MODULE_PATHNAME', 'pg_track_optimizer'
-LANGUAGE C STRICT VOLATILE;
+LANGUAGE C VOLATILE;
 
 /*
  * Show queries from current database and expose statistical data as a set of
- * separate columns.
+ * separate columns.  Only the current database's table is read.
  */
 CREATE VIEW pg_track_optimizer AS SELECT
   t.queryid, t.query,
@@ -324,8 +329,8 @@ CREATE VIEW pg_track_optimizer AS SELECT
   t.njoins -> 'mean' AS nj_avg, t.njoins -> 'stddev' AS nj_dev,
 
   t.evaluated_nodes, t.plan_nodes, t.nexecs
-FROM pg_track_optimizer() t, pg_database d
-WHERE t.dboid = d.oid AND datname = current_database();
+FROM pg_track_optimizer(
+  (SELECT oid FROM pg_database WHERE datname = current_database())) t;
 COMMENT ON VIEW pg_track_optimizer IS 'query tracking data for current database';
 
 CREATE FUNCTION pg_track_optimizer_flush()
@@ -396,7 +401,7 @@ COMMENT ON VIEW pg_track_optimizer_status IS
 
 GRANT USAGE ON SCHEMA @extschema@ TO PUBLIC;
 
-REVOKE ALL ON FUNCTION pg_track_optimizer() FROM PUBLIC;
+REVOKE ALL ON FUNCTION pg_track_optimizer(oid) FROM PUBLIC;
 REVOKE ALL ON pg_track_optimizer FROM PUBLIC;
 REVOKE ALL ON FUNCTION pg_track_optimizer_flush() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pg_track_optimizer_reset() FROM PUBLIC;

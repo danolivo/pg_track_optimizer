@@ -32,7 +32,7 @@ SELECT count(*) >= 0 AS readable FROM pg_track_optimizer;
 SELECT count(*) FROM pg_track_optimizer();
 RESET ROLE;
 
-GRANT EXECUTE ON FUNCTION pg_track_optimizer() TO regress_pgto_user;
+GRANT EXECUTE ON FUNCTION pg_track_optimizer(oid) TO regress_pgto_user;
 SET ROLE regress_pgto_user;
 SELECT count(*) >= 0 AS readable FROM pg_track_optimizer;
 SELECT count(*) >= 0 AS callable FROM pg_track_optimizer();
