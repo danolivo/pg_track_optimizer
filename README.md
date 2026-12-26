@@ -503,8 +503,8 @@ LIMIT 10;
 | `rms_error` | rstats | Root Mean Square (RMS) error per execution. Tracks running statistics of RMS error values across query executions. |
 | `twa_error` | rstats | Time-Weighted Average (TWA) error per execution: the mean node error, each node weighted by its exclusive share of the execution time (needs per-node timing). Tracks running statistics of TWA error values across query executions. |
 | `wca_error` | rstats | Cost-Weighted Average (WCA) error per execution: the mean node error, each node weighted by its exclusive share of the planned cost, scaled by the actual loops. Tracks running statistics of WCA error values across query executions. |
-| `blks_accessed` | rstats | Running statistics of blocks accessed per execution. |
-| `temp_blks` | rstats | Running statistics of temp blocks (read + written) per execution. Temp blocks indicate sorts or hash joins spilling to disk, signaling insufficient work_mem. |
+| `blks_accessed` | rstats | Running statistics of blocks accessed per execution: shared and local buffer hits and reads, plus temp blocks read. Hits and reads count alike: whether a page was cached depends on the workload, not on the plan. |
+| `temp_blks` | rstats | Running statistics of temp blocks written per execution. Temp blocks indicate sorts or hash joins spilling to disk, signaling insufficient work_mem. |
 | `exec_time` | rstats | Execution time per query in milliseconds. Tracks running statistics of execution times across query executions. |
 | `f_join_filter` | rstats | JOIN filtering factor - dimensionless time-weighted filtering overhead for JOIN nodes per execution. Calculated as (filtered_rows / produced_rows) × the node's exclusive share of the execution time, maximum over the JOIN nodes. Tracks running statistics across executions. Higher values indicate JOINs where excessive filtering significantly impacts query performance, suggesting potential for better join strategies, indexes, or query rewrites. |
 | `f_scan_filter` | rstats | Scan filtering factor - dimensionless time-weighted filtering overhead for scan nodes per execution. Calculated as (filtered_rows / produced_rows) × the node's exclusive share of the execution time, maximum over the scan nodes. Tracks running statistics across executions. Higher values indicate scans where many rows were fetched but filtered out, consuming significant query time - prime candidates for better indexes or predicate pushdown. |
@@ -520,7 +520,7 @@ LIMIT 10;
 
 ### The RStats Type
 
-The `RStats` type is a custom PostgreSQL type for tracking running statistics using Welford's algorithm for numerical stability (thanks [pg_running_stats](https://github.com/chanukyasds/pg_running_stats) for the idea and coding template). It's used for the `avg_error`, `rms_error`, `twa_error`, `wca_error`, `blks_accessed`, `temp_blks`, and `exec_time` columns to provide detailed statistics about all error metrics, block access patterns, temp block usage (work_mem indicator), and execution times across multiple query executions.
+The `RStats` type is a custom PostgreSQL type for tracking running statistics using Welford's algorithm for numerical stability (thanks [pg_running_stats](https://github.com/chanukyasds/pg_running_stats) for the idea and coding template). It's used for the `avg_error`, `rms_error`, `twa_error`, `wca_error`, `blks_accessed`, `temp_blks`, `exec_time`, `f_join_filter`, `f_scan_filter`, `f_worst_splan`, `f_reread`, `f_rescan` and `njoins` columns to provide detailed statistics about all error metrics, block access patterns, temp block usage (work_mem indicator), execution times, the planning factors and the plan shape across multiple query executions.
 
 **Fields accessible via the `->` operator:**
 - `count`: Number of observations

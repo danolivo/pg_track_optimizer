@@ -150,6 +150,20 @@ RESET enable_hashjoin;
 RESET enable_mergejoin;
 RESET enable_material;
 
+/*
+ * A scan whose own filter calls a SubPlan is still a leaf of the plan tree:
+ * its filtered tuples must reach the scan filter factor, as they do without
+ * the SubPlan.  Both scans remove 900 of 1000 rows.
+ */
+SELECT pg_track_optimizer_reset() >= 0 AS cleaned;
+SELECT count(*) FROM join_outer WHERE val = 7;
+SELECT count(*) FROM join_outer
+WHERE val = (SELECT join_outer.id - join_outer.id + 7 OFFSET 0);
+SELECT sf_cnt, sf_max > 0 AS filtered, plan_nodes
+FROM pg_track_optimizer
+WHERE query LIKE 'SELECT count(*) FROM join_outer%'
+ORDER BY plan_nodes;
+
 DROP TABLE join_inner,join_outer;
 SELECT * FROM pg_track_optimizer_reset();
 DROP EXTENSION pg_track_optimizer;

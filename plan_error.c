@@ -980,6 +980,38 @@ child_row_fraction(PlanState *pstate, PlanEstimatorContext *ctx)
 }
 
 /*
+ * Returns true if the plan node has no child plan nodes.
+ *
+ * InitPlans and SubPlans don't count: a scan whose filter calls a SubPlan is
+ * still a leaf of the plan tree.  The special children are those that
+ * planstate_tree_walker() visits besides the outer and inner plans.
+ */
+static bool
+node_is_leaf(PlanState *pstate)
+{
+	if (outerPlanState(pstate) != NULL || innerPlanState(pstate) != NULL)
+		return false;
+
+	switch (nodeTag(pstate))
+	{
+		case T_AppendState:
+			return ((AppendState *) pstate)->as_nplans == 0;
+		case T_MergeAppendState:
+			return ((MergeAppendState *) pstate)->ms_nplans == 0;
+		case T_BitmapAndState:
+			return ((BitmapAndState *) pstate)->nplans == 0;
+		case T_BitmapOrState:
+			return ((BitmapOrState *) pstate)->nplans == 0;
+		case T_SubqueryScanState:
+			return ((SubqueryScanState *) pstate)->subplan == NULL;
+		case T_CustomScanState:
+			return ((CustomScanState *) pstate)->custom_ps == NIL;
+		default:
+			return true;
+	}
+}
+
+/*
  * prediction_walker
  *		planstate_tree_walker() callback: walks the subtree, then folds the
  *		node into the PlanEstimatorContext passed as context.  Always returns
@@ -992,7 +1024,6 @@ prediction_walker(PlanState *pstate, void *context)
 							real_rows = 0;
 	PlanEstimatorContext   *ctx = (PlanEstimatorContext *) context;
 	double					nloops;
-	int						tmp_counter;
 	double					relative_time;
 	double					node_error;
 	double					node_time; /* Time in msecs. */
@@ -1009,10 +1040,7 @@ prediction_walker(PlanState *pstate, void *context)
 	double					outer_parent_fraction = ctx->parent_fraction;
 	double					row_fraction;
 
-	/* At first, increment the counter */
 	ctx->counter++;
-
-	tmp_counter = ctx->counter;
 
 	/*
 	 * Before descending: node_parameterised() of the scans below must know
@@ -1411,7 +1439,7 @@ prediction_walker(PlanState *pstate, void *context)
 	 * time-weighted filtering cost. This helps surface scans that would benefit
 	 * most from better indexing or predicate pushdown.
 	 */
-	if (tmp_counter == ctx->counter && ctx->has_timing)
+	if (ctx->has_timing && node_is_leaf(pstate))
 	{
 		double	sf_factor = (pstate->instrument->nfiltered1 / nloops);
 

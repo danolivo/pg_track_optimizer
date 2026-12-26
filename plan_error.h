@@ -72,10 +72,7 @@ typedef struct PlanEstimatorContext
 	/* Number of nodes assessed */
 	int		nnodes;
 
-	/*
-	 * Total number of nodes in the plan.  prediction_walker() also detects
-	 * leaf nodes by it: a node is a leaf if the descent visited nothing.
-	 */
+	/* Total number of nodes in the plan */
 	int 	counter;
 
 	/* Number of JOIN nodes (NestLoop, HashJoin, MergeJoin) in the plan */
