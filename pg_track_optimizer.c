@@ -420,7 +420,12 @@ static void pgto_before_shmem_exit(int code, Datum arg);
 static inline bool
 pgto_tracking_enabled(QueryDesc *queryDesc, int eflags)
 {
+	/*
+	 * A query without an ID is never stored (e.g. the body of a BEGIN ATOMIC
+	 * SQL function): don't instrument it either.
+	 */
 	if (IsQueryIdEnabled() && !IsParallelWorker() &&
+		queryDesc->plannedstmt->queryId != UINT64CONST(0) &&
 		queryDesc->plannedstmt->utilityStmt == NULL &&
 		(log_min_error >= 0. || track_mode == TRACK_MODE_FORCED) &&
 		track_mode != TRACK_MODE_DISABLED &&
