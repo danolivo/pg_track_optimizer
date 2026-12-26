@@ -82,7 +82,7 @@ PG_MODULE_MAGIC_EXT(
  * different shared memory layouts but the same file format would write the
  * same file under two unrelated locks.
  */
-#define PGTO_DATA_VERSION	20261227
+#define PGTO_DATA_VERSION	20261228
 
 /* Name of the root DSM segment of this layout version */
 #define PGTO_ROOT_NAME		EXTENSION_NAME "." CppAsString2(PGTO_DATA_VERSION)
@@ -218,15 +218,6 @@ typedef struct PgtoStore
 } PgtoStore;
 
 /*
- * Key for the tracker hash table.
- */
-typedef struct DSMOptimizerTrackerKey
-{
-	Oid			dbOid;
-	uint64		queryId;
-} DSMOptimizerTrackerKey;
-
-/*
  * Entry in the optimiser tracking hash table.
  *
  * Contains both per-execution snapshots (overwritten each time) and
@@ -234,7 +225,11 @@ typedef struct DSMOptimizerTrackerKey
  */
 typedef struct DSMOptimizerTrackerEntry
 {
-	DSMOptimizerTrackerKey	key;
+	/*
+	 * Hash key.  Every database has a table of its own, so the query id is
+	 * enough; 0 is never a key, see the EOF marker of the statistics file.
+	 */
+	uint64					queryId;
 
 	/* Per-execution statistics (most recent execution only - snapshots) */
 	int32					evaluated_nodes;	/* Number of plan nodes evaluated (last execution) */
@@ -277,7 +272,7 @@ typedef struct DSMOptimizerTrackerEntry
  * pgto_set_hash_tranche() before any table is created or attached.
  */
 static dshash_parameters dsh_params = {
-	sizeof(DSMOptimizerTrackerKey),
+	sizeof(uint64),
 	sizeof(DSMOptimizerTrackerEntry),
 	dshash_memcmp,
 	dshash_memhash,
@@ -1075,7 +1070,7 @@ static void
 store_data(QueryDesc *queryDesc, PlanErrorResult *res)
 {
 	DSMOptimizerTrackerEntry   *entry;
-	DSMOptimizerTrackerKey		key;
+	uint64						key;
 	bool						found;
 	size_t						querylen = -2;
 	dshash_table			   *htab = mystore.htab;
@@ -1094,9 +1089,7 @@ store_data(QueryDesc *queryDesc, PlanErrorResult *res)
 		  track_mode == TRACK_MODE_FORCED))
 		return;
 
-	memset(&key, 0, sizeof(DSMOptimizerTrackerKey));
-	key.dbOid = MyDatabaseId;
-	key.queryId = queryDesc->plannedstmt->queryId;
+	key = queryDesc->plannedstmt->queryId;
 
 	/*
 	 * Look the key up without inserting first.  The budget gates the paths
@@ -1586,12 +1579,11 @@ pg_track_optimizer(PG_FUNCTION_ARGS)
 			if (!DsaPointerIsValid(entry->query_ptr))
 				continue;
 
-			Assert(entry->key.queryId != UINT64CONST(0) &&
-				   entry->key.dbOid == store.dbOid);
+			Assert(entry->queryId != UINT64CONST(0));
 
 			memset(nulls, 0, DATATBL_NCOLS);
-			values[i++] = ObjectIdGetDatum(entry->key.dbOid);
-			values[i++] = Int64GetDatum(entry->key.queryId);
+			values[i++] = ObjectIdGetDatum(store.dbOid);
+			values[i++] = Int64GetDatum(entry->queryId);
 
 			/* Query string (validity established by the skip above) */
 			str = (char *) dsa_get_address(area, entry->query_ptr);
@@ -1662,7 +1654,7 @@ reset_htab(void)
 			/* Release exactly what store_data() charged for this entry */
 			uint64		cost = entry_memory_cost(strlen(str));
 
-			Assert(entry->key.queryId != UINT64CONST(0));
+			Assert(entry->queryId != UINT64CONST(0));
 
 			/* At first, free memory, allocated for the query text */
 			dsa_free(area, entry->query_ptr);
@@ -1852,8 +1844,8 @@ pgto_fread(PgtoFile *f, void *buf, size_t len)
 /*
  * Specifics of storing the dshash table:
  * We don't block the table entirely, so we don't know how many records
- * will be eventually stored. We write an EOF marker entry (with queryId=0
- * and dbOid=InvalidOid) after all records, followed by the actual count.
+ * will be eventually stored. We write an EOF marker entry (with queryId=0)
+ * after all records, followed by the actual count.
  * Returns the number of records written.
  *
  * Failures are reported at 'elevel'.  Below ERROR - the on-exit flush, where
@@ -1914,8 +1906,7 @@ _flush_hash_table(PgtoStore *store, int elevel)
 		if (!DsaPointerIsValid(entry->query_ptr))
 			continue;
 
-		Assert(entry->key.queryId != UINT64CONST(0) &&
-			   entry->key.dbOid == store->dbOid);
+		Assert(entry->queryId != UINT64CONST(0));
 
 		str = (char *) dsa_get_address(area, entry->query_ptr);
 		len = strlen(str);
@@ -1936,8 +1927,8 @@ _flush_hash_table(PgtoStore *store, int elevel)
 	scanning = false;
 
 	/*
-	 * Write EOF marker entry: an entry with queryId=0 and dbOid=InvalidOid
-	 * signals end of records. This allows the reader to detect end of data
+	 * Write EOF marker entry: an entry with queryId=0 signals end of
+	 * records. This allows the reader to detect end of data
 	 * without knowing the record count upfront.  The actual record count
 	 * follows, for verification.
 	 */
@@ -2001,9 +1992,9 @@ error:
  * pgto_store_open() calls it before the table is published, holding the
  * directory partition lock of the database.
  *
- * Records are read until an EOF marker entry is encountered (queryId=0 and
- * dbOid=InvalidOid). After the EOF marker, a stored record count is read
- * for verification.
+ * Records are read until an EOF marker entry is encountered (queryId=0).
+ * After the EOF marker, a stored record count is read for verification.  The
+ * file holds one database, named by the file name.
  *
  * Every record is charged against the shared budget as it is read, and the
  * whole file is refused if it does not fit into what is left of the budget.
@@ -2090,10 +2081,7 @@ _load_hash_table(PgtoStore *store)
 	}
 	pfree(ver_str);
 
-	/*
-	 * Read records until we encounter the EOF marker entry (queryId=0 and
-	 * dbOid=InvalidOid).
-	 */
+	/* Read records until we encounter the EOF marker entry (queryId=0) */
 	for (;;)
 	{
 		char	   *str;
@@ -2105,15 +2093,9 @@ _load_hash_table(PgtoStore *store)
 		if (!pgto_fread(&f, &disk_entry, sizeof(DSMOptimizerTrackerEntry)))
 			goto read_error;
 
-		/* Check for EOF marker: queryId=0 and dbOid=InvalidOid */
-		if (disk_entry.key.queryId == UINT64CONST(0) &&
-			!OidIsValid(disk_entry.key.dbOid))
+		/* Check for EOF marker */
+		if (disk_entry.queryId == UINT64CONST(0))
 			break;
-
-		/* Validate entry has valid key, belonging to this database */
-		if (disk_entry.key.queryId == UINT64CONST(0) ||
-			disk_entry.key.dbOid != store->dbOid)
-			goto data_corrupted_error;
 
 		/* Load query string */
 		if (!pgto_fread(&f, &len, sizeof(uint32)))
@@ -2171,7 +2153,7 @@ _load_hash_table(PgtoStore *store)
 			goto read_error;
 		}
 
-		entry = dshash_find_or_insert(htab, &disk_entry.key, &found);
+		entry = dshash_find_or_insert(htab, &disk_entry.queryId, &found);
 		if (found)
 		{
 			/* Release the lock before the table is cleared */
@@ -2179,8 +2161,8 @@ _load_hash_table(PgtoStore *store)
 			dsa_free(area, disk_entry.query_ptr);
 			ereport(WARNING,
 				(errcode(ERRCODE_DATA_CORRUPTED),
-				 errmsg("[%s] file \"%s\" has duplicate record with dbOid %u and queryId "UINT64_FORMAT,
-				 EXTENSION_NAME, filename, disk_entry.key.dbOid, disk_entry.key.queryId)));
+				 errmsg("[%s] file \"%s\" has duplicate record with queryId "UINT64_FORMAT,
+				 EXTENSION_NAME, filename, disk_entry.queryId)));
 			goto soft_failed_end;
 		}
 
@@ -2284,13 +2266,6 @@ data_version_error:
 			 EXTENSION_NAME, filename, fmtver, DATA_FORMAT_VERSION),
 			 errdetail("skip data file load for safety"),
 			 errhint("remove the file manually or reset statistics in advance")));
-	goto soft_failed_end;
-data_corrupted_error:
-	ereport(WARNING,
-			(errcode(ERRCODE_DATA_CORRUPTED),
-			 errmsg("[%s] file \"%s\" contains invalid entry with queryId "UINT64_FORMAT" and dbOid %u",
-			 EXTENSION_NAME, filename, disk_entry.key.queryId, disk_entry.key.dbOid),
-			 errhint("File may be corrupted")));
 	goto soft_failed_end;
 length_error:
 	ereport(WARNING,
