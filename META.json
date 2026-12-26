@@ -5,6 +5,7 @@
 	"version": "0.9.3",
 	"maintainer": "Andrei Lepikhov <lepihov@gmail.com>",
 	"license": "mit",
+	"release_status": "testing",
 	"provides": {
 		"pg_track_optimizer": {
 			"abstract": "Track planning decisions in comparison with execution reality",
