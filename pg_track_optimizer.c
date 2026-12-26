@@ -967,9 +967,17 @@ pgto_attach_shmem(void)
 static void
 pgto_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
+	bool		track;
+
 	pgto_attach_shmem();
 
-	if (pgto_tracking_enabled(queryDesc, eflags))
+	/*
+	 * Decide once, before the chained hook: it may change what the decision
+	 * looks at, e.g. assign a query ID.  A query whose ID appears only after
+	 * this point is not tracked.
+	 */
+	track = pgto_tracking_enabled(queryDesc, eflags);
+	if (track)
 	{
 		queryDesc->instrument_options |= effort_instrument_options();
 #if PG_VERSION_NUM >= 190000
@@ -990,7 +998,7 @@ pgto_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	else
 		standard_ExecutorStart(queryDesc, eflags);
 
-	if (!pgto_tracking_enabled(queryDesc, eflags))
+	if (!track)
 		return;
 
 #if PG_VERSION_NUM < 190000
@@ -1325,9 +1333,17 @@ pgto_ExecutorEnd(QueryDesc *queryDesc)
 		 */
 		goto end;
 
-	/* pgto_ExecutorStart() requested at least row counts for the plan */
-	Assert(queryDesc->planstate->instrument &&
-		   queryDesc->instrument_options & INSTRUMENT_ROWS);
+	/*
+	 * pgto_ExecutorStart() requested at least row counts for the plan if it
+	 * decided to track the query.  The query-level instrumentation may come
+	 * from another extension (pg_stat_statements allocates totaltime before
+	 * PostgreSQL 19), and the decision above may differ from the one at start
+	 * if something assigned the query ID in between: without the node
+	 * instrumentation there is nothing to assess.
+	 */
+	if (queryDesc->planstate->instrument == NULL ||
+		(queryDesc->instrument_options & INSTRUMENT_ROWS) == 0)
+		goto end;
 
 	/*
 	 * Make sure we operate in the per-query context, so any cruft will be
